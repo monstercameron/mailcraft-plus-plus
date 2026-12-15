@@ -10,6 +10,7 @@ import (
 type signInData struct {
 	Message  string
 	ShowCode bool
+	Android  bool
 }
 
 func showSignInCode(status int, message string) bool {
@@ -28,7 +29,7 @@ func showSignInCode(status int, message string) bool {
 
 // The signed-out document contains neither the application nor mailbox data.
 // A plain form also works when WebAssembly has not loaded.
-func signInPage(w http.ResponseWriter, status int, message string) {
+func (s *relay) signInPage(w http.ResponseWriter, status int, message string) {
 	// Same-origin form posts need the browser to send Origin. A blanket
 	// no-referrer policy can turn it into "null" on a navigation.
 	w.Header().Set("Referrer-Policy", "same-origin")
@@ -40,6 +41,7 @@ func signInPage(w http.ResponseWriter, status int, message string) {
 	if err == nil {
 		_ = page.Execute(w, signInData{
 			Message:  message,
+			Android:  s.androidAvailable(),
 			ShowCode: showSignInCode(status, message),
 		})
 	}
@@ -89,4 +91,5 @@ p[role="alert"]{color:var(--error);margin:0 0 14px}
 <button id="passkey-btn" type="button" class="secondary">Sign in with passkey</button>
 <p id="passkey-status" role="alert" hidden></p>
 </div>
+{{if .Android}}` + androidLink + `{{end}}
 </main><script src="/auth/passkeys/login.js" defer></script></body></html>`

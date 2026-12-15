@@ -16,8 +16,11 @@ android {
         applicationId = "work.mailcraft.personal"
         minSdk = 33
         targetSdk = 37
-        versionCode = 1
-        versionName = file("../../VERSION").readText().trim()
+        val semver = file("../../VERSION").readText().trim()
+        val (major, minor, patch) = semver.split('.').map(String::toInt)
+        require(major in 0..2099 && minor in 0..999 && patch in 0..999)
+        versionCode = major * 1_000_000 + minor * 1_000 + patch
+        versionName = semver
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += "arm64-v8a" }
     }

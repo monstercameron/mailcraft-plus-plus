@@ -100,7 +100,7 @@ func (s *relay) login(w http.ResponseWriter, r *http.Request, key [32]byte) {
 
 	a := &s.owners
 	if !a.attempt.TryLock() {
-		loginError(w, form, 429, "Another sign-in is in progress. Try again.")
+		s.loginError(w, form, 429, "Another sign-in is in progress. Try again.")
 		return
 	}
 	defer a.attempt.Unlock()
@@ -112,33 +112,33 @@ func (s *relay) login(w http.ResponseWriter, r *http.Request, key [32]byte) {
 	if a.failures >= 5 {
 		s.recordSecurity("login_throttled", r)
 		w.Header().Set("Retry-After", "60")
-		loginError(w, form, 429, "Too many attempts. Try again in a minute.")
+		s.loginError(w, form, 429, "Too many attempts. Try again in a minute.")
 		return
 	}
 	if !s.verifier.matches(creds.Password) {
 		a.failures++
 		s.recordSecurity("login-rejected", r)
-		loginError(w, form, 401, "That password didn’t match. Try again.")
+		s.loginError(w, form, 401, "That password didn’t match. Try again.")
 		return
 	}
 	if err := s.unlockSealed(creds.Password); err != nil {
-		loginError(w, form, 503, "Could not unlock mailbox storage. Check the server configuration.")
+		s.loginError(w, form, 503, "Could not unlock mailbox storage. Check the server configuration.")
 		return
 	}
 	method, status := s.passwordFactor(r.Context(), creds.Code)
 	switch status {
 	case 428:
-		loginError(w, form, status, "Enter your password and an authenticator or recovery code.")
+		s.loginError(w, form, status, "Enter your password and an authenticator or recovery code.")
 		return
 	case 401:
 		a.failures++
 		s.recordSecurity("login-rejected", r)
-		loginError(w, form, status, "Enter a fresh authenticator code or an unused recovery code.")
+		s.loginError(w, form, status, "Enter a fresh authenticator code or an unused recovery code.")
 		return
 	case 200:
 		s.issueOwnerSession(w, r, key, form, method)
 	default:
-		loginError(w, form, 503, "Sign-in settings unavailable. Try again later.")
+		s.loginError(w, form, 503, "Sign-in settings unavailable. Try again later.")
 	}
 }
 
@@ -192,9 +192,9 @@ func (s *relay) issueOwnerSession(w http.ResponseWriter, r *http.Request, key [3
 	w.WriteHeader(204)
 }
 
-func loginError(w http.ResponseWriter, form bool, status int, message string) {
+func (s *relay) loginError(w http.ResponseWriter, form bool, status int, message string) {
 	if form {
-		signInPage(w, status, message)
+		s.signInPage(w, status, message)
 	} else {
 		http.Error(w, message, status)
 	}

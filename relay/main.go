@@ -148,6 +148,10 @@ func (s *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		deny()
 		return
 	}
+	if r.URL.Path == androidPath {
+		s.serveAndroid(w, r)
+		return
+	}
 	if strings.HasPrefix(r.URL.Path, "/reader/") {
 		s.reader(w, r)
 		return
@@ -308,7 +312,7 @@ func (s *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if s.verifier != nil {
-			signInPage(w, 401, "")
+			s.signInPage(w, 401, "")
 			return
 		}
 		http.SetCookie(w, s.cookie(s.session))
@@ -330,6 +334,17 @@ func (s *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	full := filepath.Join(s.root, name)
+	if name == "index.html" && s.androidAvailable() {
+		page, err := os.ReadFile(full)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		page = bytes.Replace(page, []byte("<template>mailcraft-android-download</template>"), []byte(androidLink), 1)
+		h.Set("Content-Type", "text/html; charset=utf-8")
+		http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(page))
+		return
+	}
 	if strings.HasSuffix(name, ".wasm") || strings.HasSuffix(name, ".js") {
 		h.Add("Vary", "Accept-Encoding")
 		for _, coding := range strings.Split(r.Header.Get("Accept-Encoding"), ",") {

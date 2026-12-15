@@ -33,6 +33,12 @@ Copy-Item target/aarch64-linux-android/debug/libpersonal_reader.so $lib
 
 Rebuild the bridge after changing Rust code. For distribution build and copy the corresponding release library. From this directory, `./gradlew assembleRelease -PreaderOrigin=https://mail.example.org` builds an unsigned APK. Set your own HTTPS origin at build time and sign privately.
 
+## Offer the Android download
+
+Build with the same HTTPS origin as the relay. Sign the release with a private Android signing key and verify it with `apksigner verify --print-certs`. Keep that key for upgrades. Mount a directory containing just the signed `MailCraft.apk` read-only at `/site/android` in the relay container. Do not include any keys, credentials or user data in the APK or mount.
+
+On an HTTPS site with owner sign-in enabled, the lock screen links to `/android/MailCraft.apk` when the file is present. This single file is publicly downloadable. Readers must still sign in to access mail. Remove the file to withdraw the download.
+
 ## Emulator checks
 
 Start a dedicated ARM64 emulator and set ANDROID_SERIAL to its serial. The fixture creates a fresh encrypted SQLite database, sample messages and a temporary certificate. Start it at the repository root.

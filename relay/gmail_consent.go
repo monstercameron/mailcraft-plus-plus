@@ -424,7 +424,7 @@ func (s *relay) handleGmailConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	if !valid || !s.ownerLifetimeActive(lifetime) {
 		if r.Method == http.MethodGet {
-			signInPage(w, http.StatusUnauthorized, "")
+			s.signInPage(w, http.StatusUnauthorized, "")
 		} else {
 			http.Error(w, "Locked", http.StatusUnauthorized)
 		}

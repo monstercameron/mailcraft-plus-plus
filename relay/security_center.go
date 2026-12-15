@@ -427,7 +427,7 @@ func (s *relay) handleSecurityPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !valid || !s.ownerLifetimeActive(lifetime) {
-		signInPage(w, http.StatusUnauthorized, "")
+		s.signInPage(w, http.StatusUnauthorized, "")
 		return
 	}
 	renderSecurityDashboard(w, template.HTML(strings.TrimSpace(factorSettingsHTML)), template.HTML(strings.TrimSpace(backupSettingsHTML)))
