@@ -188,6 +188,7 @@ impl Assistant {
             let label = match state {
                 "Synced" => "Encrypted · Saved",
                 "Saving…" => "Saving…",
+                crate::storage::CONFLICT => "Sync conflict",
                 _ => "Save failed · Retry",
             };
             let mode = if crate::storage::receive_only() { "Receive only" } else { "" };

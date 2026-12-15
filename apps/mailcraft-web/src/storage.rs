@@ -10,7 +10,7 @@ use web_sys::{Cache, Headers, RequestInit, Response};
 type Result<T> = std::result::Result<T, &'static str>;
 const LOCAL: &str = "Previous browser cache needs attention";
 const OFFLINE: &str = "Server unavailable · keep this tab open";
-const CONFLICT: &str = "Sync conflict · export this copy before switching devices";
+pub(crate) const CONFLICT: &str = "Sync conflict · export this copy before switching devices";
 const EMPTY: &str = "\"empty\"";
 const MAIL: &str = "/store/mailbox";
 const UI: &str = "/store/preferences";
@@ -214,6 +214,9 @@ pub fn store(mail: bool, text: &str) -> Result<()> {
     let path = if mail { MAIL } else { UI };
     if text.len() > if mail { 64 << 20 } else { 2 << 20 } {
         return Err("Storage limit reached. Export your mailbox.");
+    }
+    if slot(path).with_borrow(|d| d.conflict) {
+        return Err(CONFLICT);
     }
     if slot(path).with_borrow(|d| d.cache_blocked || !d.loaded) {
         return Err(OFFLINE);

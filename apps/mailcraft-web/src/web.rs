@@ -133,7 +133,7 @@ pub fn start() {
                     let opening = mailcraft_ui_egui::opening::Opening::new(rx, Default::default(), build).with_stored_state(stored_state);
                     let locale = web_sys::window().and_then(|w| w.navigator().language());
                     let app = MailApp::opening(opening, first_prefs, locale);
-                    let saved_ui = serde_json::to_string(&app.prefs()).unwrap_or_default();
+                    let saved_ui = None;
                     Ok(Box::new(WebShell { app, inbox, saved_ui, checked: 0.0, assistant: Default::default(), rewrite:Default::default(), list:Default::default(), files:Default::default() }))
                 }),
             )
@@ -265,12 +265,12 @@ async fn after_a_frame() {
 }
 
 /// Wraps the app to read dropped files asynchronously (browsers can't read them synchronously),
-/// feed them through the inbox, and keep the interface settings in the browser's storage.
+/// feed them through the inbox, and sync interface settings with the encrypted Go store.
 struct WebShell {
     app: MailApp,
     inbox: Inbox,
     /// The interface settings as last stored.
-    saved_ui: String,
+    saved_ui: Option<String>,
     checked: f64,
     assistant: crate::assistant::Assistant,
     rewrite: crate::rewrite::Rewrite,
@@ -297,18 +297,10 @@ impl eframe::App for WebShell {
         }
         self.app.logic(ctx);
         open_links(ctx);
-        // Interface settings: stored when they change, checked every couple of seconds.
-        let now = mailcraft_ui_egui::now_ms();
-        if now - self.checked > 2000.0 {
-            self.checked = now;
-            if !page::is_ephemeral(&query())
-                && matches!(stored_state(), StoredState::Kept)
-                && let Ok(text) = serde_json::to_string(&self.app.prefs())
-                && text != self.saved_ui
-            {
-                let _ = crate::storage::store(false, &text);
-                self.saved_ui = text;
-            }
+        // Establish the baseline only after Go has supplied the saved state.
+        // Opening another device must not write startup defaults back.
+        if self.saved_ui.is_none() && !self.app.is_opening() && writer() {
+            self.saved_ui = serde_json::to_string(&self.app.prefs()).ok();
         }
     }
 
@@ -327,6 +319,23 @@ impl eframe::App for WebShell {
         self.files.ui(&self.app,ui.ctx());
         self.rewrite.ui(&mut self.app,ui.ctx());
         open_links(ui.ctx());
+
+        // Capture changes after the widgets handle the click, including when
+        // the browser goes idle immediately afterwards. Background changes
+        // use the same path, without serializing on every animation frame.
+        let now = mailcraft_ui_egui::now_ms();
+        let commit = ui.input(|i| i.pointer.any_released() || i.events.iter().any(|event| matches!(event, egui::Event::Key { pressed:false, .. } | egui::Event::WindowFocused(false))));
+        if (commit || now - self.checked >= 1000.) && !self.app.is_opening() && writer() {
+            self.checked = now;
+            if let Some(saved) = &self.saved_ui
+                && let Ok(text) = serde_json::to_string(&self.app.prefs())
+                && text != *saved
+                && crate::storage::store(false, &text).is_ok()
+            {
+                self.saved_ui = Some(text);
+                ui.ctx().request_repaint();
+            }
+        }
     }
 }
 

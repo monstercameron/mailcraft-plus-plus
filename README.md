@@ -4,7 +4,7 @@
 
 We built **Personal Mail** on [MailCraft](https://github.com/UCSLabs/mailcraft). It's a self-hosted web app for one Gmail account. **TypeSafe Jev** sorts incoming mail using categories you define. **GPT-6 Luna** writes two-line summaries, helps with replies and gives questionable junk a second look. You can use the inbox with both switched off.
 
-[Run it locally](#try-it-locally) · [See what changed](#what-we-changed-in-mailcraft) · [Check what goes to each model](#what-leaves-the-server) · [Deploy with Docker](#deploy-on-your-own-host) · [Version 0.1.1](VERSION)
+[Run it locally](#try-it-locally) · [See what changed](#what-we-changed-in-mailcraft) · [Check what goes to each model](#what-leaves-the-server) · [Deploy with Docker](#deploy-on-your-own-host) · [Version 0.1.2](VERSION)
 
 ## See the deadline before you open the email
 
@@ -59,6 +59,7 @@ We kept the Rust mail engine, command ribbon, reading pane and rule system. We a
 
 - **A browser client with a small Go server.** MailCraft runs as WebAssembly. Go handles Gmail connections, storage and model traffic. Provider keys stay on the server.
 - **A bounded inbox.** The browser loads up to 200 Inbox positions per page and fetches bodies on demand. Go gradually fills an encrypted SQLite cache and manages a separate 1 GB attachment cache. Search covers the loaded mail.
+- **The same setup on another computer.** Sign in to the same server and your last saved theme, layout, Summary toggle, junk settings, categories and Jev refinements follow you. Wait for **Encrypted · Saved** before switching devices.
 - **Live updates.** Go checks Gmail about every five minutes, or sooner with **Sync Inbox**, and pushes changes to the open app over a WebSocket. Go can keep syncing with the browser closed. Jev catches up when you return.
 - **Background filing.** Up to ten Jev requests run concurrently. Each has a 30-second timeout. Failed incoming jobs retry after 3, 9, 27 seconds and so on, up to a 15-minute interval. The encrypted queue survives a reload.
 - **One activity indicator per message.** Hover the spinner beside a sender to see which jobs are running, even when filtering and summarizing overlap. A quiet footer notice flags exhausted AI credits.
@@ -114,7 +115,7 @@ For your own mail, open [Personal Mail](http://127.0.0.1:8772/), choose **Connec
 1. Check outbound access to Gmail IMAP on port 993 and SMTP on 465. If the host blocks SMTP, set `MAIL_RECEIVE_ONLY=1` in `.env` before starting the service. This skips the SMTP sign-in check, displays a receive-only status and rejects outgoing sends.
 2. Set `MAIL_ORIGIN` to your exact HTTPS origin and `RELAY_PASSWORD` to a unique random value of at least 24 characters. Use the login name `owner`.
 3. Keep port 8772 on loopback. Put a reverse proxy in front of it, preserve the Host header and support WebSocket upgrades. Follow the [HTTPS and storage guide](PERSONAL-MAIL.md#private-https-site) before making it reachable.
-4. Use the source build above or, once published, a versioned GitHub Container Registry image. For release `v0.1.1` the image name is `ghcr.io/monstercameron/mailcraft-plus-plus:0.1.1`. Verify the image digest before deploying.
+4. Use the source build above or, once published, a versioned GitHub Container Registry image. For release `v0.1.2` the image name is `ghcr.io/monstercameron/mailcraft-plus-plus:0.1.2`. Verify the image digest before deploying.
 
 ## Build on it
 

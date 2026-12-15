@@ -679,7 +679,7 @@ impl Filter {
             if let Some(editor)=&mut self.editor{
                 let ready=crate::web::writer() && crate::storage::status()=="Synced";
                 if let Some(saved)=editor.show(app,account,ui,ready) {
-                    if saved {self.notice=format!("{} saved. Jev will use it on the next check.",editor.name.trim());}
+                    if saved {app.save_rule_changes(ctx); self.notice=format!("{} updated. Jev will use it on the next check.",editor.name.trim());}
                     self.editor=None;
                 }
                 return;
@@ -688,7 +688,7 @@ impl Filter {
                 let ready=crate::web::writer() && self.active.is_empty() && self.queue.is_empty() && crate::storage::status()=="Synced";
                 if let Some(n)=wizard.ui(&mut app.session,account,ui,ready){
                     self.wizard=None;
-                    if n>0 {self.notice=if n==1 {"Added a filing rule. Jev will use it on the next run.".into()} else {format!("Added {n} filing rules. Jev will use them on the next run.")};}
+                    if n>0 {app.save_rule_changes(ctx); self.notice=if n==1 {"Added a filing rule. Jev will use it on the next run.".into()} else {format!("Added {n} filing rules. Jev will use them on the next run.")};}
                 }
                 return;
             }
@@ -723,6 +723,7 @@ impl Filter {
                         for (name,hint,color) in neural::STARTERS{
                             if let Err(e)=neural::add(&mut app.session,account,name,hint,color,None){self.notice=e;break;}
                         }
+                        app.save_rule_changes(ctx);
                     }
                 });
             } else {

@@ -6893,6 +6893,14 @@ impl MailApp {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub fn save_rule_changes(&mut self, ctx: &egui::Context) {
+        // Explicit rule saves should not wait for the next periodic autosave.
+        self.last_autosave = now_ms() - 3001.;
+        self.autosave_tick(ctx);
+        ctx.request_repaint();
+    }
+
     fn autosave_tick(&mut self, ctx: &egui::Context) {
         // How far the saver has got is looked at before what it reports: when it has nothing
         // left, whatever it wrote is among the reports read next.
