@@ -229,7 +229,7 @@ func (s *relay) scan(w *worker, c *imapclient.Client, sel *imap.SelectData) (*in
 		return nil, errInbox
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] > ids[j] })
-	header := &imap.FetchItemBodySection{Peek: true, Specifier: imap.PartSpecifierHeader, HeaderFields: strings.Fields("FROM TO CC DATE SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE REPLY-TO")}
+	header := &imap.FetchItemBodySection{Peek: true, Specifier: imap.PartSpecifierHeader, HeaderFields: strings.Fields("FROM TO CC DATE SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE REPLY-TO AUTO-SUBMITTED PRECEDENCE LIST-ID LIST-UNSUBSCRIBE X-AUTO-RESPONSE-SUPPRESS")}
 	for len(ids) > 0 {
 		if !pause(w.ctx, 250*time.Millisecond) {
 			return nil, context.Canceled

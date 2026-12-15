@@ -8,3 +8,26 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
   html, body { background: #1f1f1f; }
   #mailcraft_loading { color: #aaa; }
 }
+
+/* The shield is independent of the canvas and remains visible offline. */
+#mailcraft_workspace { width: 100%; height: 100%; }
+#mailcraft_workspace[inert] { visibility: hidden; }
+#mailcraft_shield:not([hidden]) {
+  --bg:#f3f5f8; --surface:white; --ink:#1a2029; --border:#ccd3df; --blue:#195ba7; --btn:white;
+  position:fixed; inset:0; z-index:2147483647; display:grid; place-items:center;
+  background:var(--bg); color:var(--ink); font:14px system-ui,sans-serif; padding:18px; overflow:auto;
+}
+#mailcraft_shield * { box-sizing:border-box; }
+#mailcraft_shield > div { width:min(100%,360px); padding:29px; border:1px solid var(--border); border-radius:14px; background:var(--surface); }
+#mailcraft_shield h1 { display:flex; align-items:center; gap:13px; font-size:21px; letter-spacing:-.4px; margin:0; font-weight:600; }
+#mailcraft_shield svg { color:var(--blue); }
+#mailcraft_shield p { margin:16px 0; line-height:1.5; }
+#mailcraft_shield label { font-weight:500; }
+#mailcraft_shield button, #mailcraft_shield input { font:inherit; display:block; width:100%; border-radius:7px; padding:11px 13px; }
+#mailcraft_shield input { background:var(--bg); border:1px solid var(--border); margin:8px 0 16px; font-size:16px; color:inherit; }
+#mailcraft_shield :focus-visible { outline:2px solid var(--blue); outline-offset:2px; }
+#mailcraft_shield button { background:var(--blue); color:var(--btn); border:0; font-weight:600; cursor:pointer; }
+#mailcraft_shield button:hover { filter:brightness(1.07); }
+@media (prefers-color-scheme: dark) {
+  #mailcraft_shield:not([hidden]) { --bg:#17181c; --surface:#25262b; --ink:#f1f2f6; --border:#454953; --blue:#8fc0ff; --btn:#0d2039; }
+}

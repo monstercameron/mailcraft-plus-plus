@@ -718,7 +718,10 @@ pub fn paint(
     let ctx = ui.ctx().clone();
     // The pointer is sensed over all of the body that is in view, its margins and the room under
     // a short message too: a drag that selects begins and ends wherever the pointer happens to be.
-    let response = ui.interact(clip, ui.scope_id().with("body"), select::sense(ui));
+    // Summary and message actions above the document own their own clicks.
+    let mut selectable = clip;
+    selectable.min.y = selectable.min.y.max(area.top()).min(clip.bottom());
+    let response = ui.interact(selectable, ui.scope_id().with("body"), select::sense(ui));
     if let Some(state) = state.as_deref_mut() {
         select::body(ui, &response, laid, area.min, state);
     }

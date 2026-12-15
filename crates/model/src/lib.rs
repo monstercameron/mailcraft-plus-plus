@@ -20,6 +20,7 @@ mod contact;
 pub mod contact_sync;
 #[cfg(test)]
 mod contact_sync_tests;
+mod date_reminders;
 pub mod dav;
 pub mod dav_down;
 mod dav_find;
@@ -35,13 +36,22 @@ pub mod headers;
 mod jmap_server;
 mod junk;
 pub mod load_limit;
+/// Private, local notes. These are never serialized into sent messages.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IdentityReview {
+    pub message: Id,
+    pub sender: String,
+    pub summary: String,
+    pub sources: Vec<String>,
+}
+pub use date_reminders::MailDateReminder;
 mod mailbox;
-#[cfg(target_arch = "wasm32")]
-pub mod neural_queue;
 mod message;
 pub mod messages;
 #[cfg(test)]
 mod messages_tests;
+#[cfg(target_arch = "wasm32")]
+pub mod neural_queue;
 mod note;
 pub mod oauth;
 mod offline;
@@ -100,14 +110,13 @@ pub use jmap_server::{JmapServer, MAX_JMAP_ID, is_jmap_id};
 pub use junk::{Added, JunkList, JunkLists, MAX_JUNK_ENTRIES, junk_entry, junk_key};
 pub use load_limit::{MIN_ITEM_BYTES, from_json};
 pub use mailbox::{
-    CategoryGuidance,
-    Account, AccountKind, AsWritten, BETWEEN_MAILBOXES, COPY_INTO_ARCHIVE, COPY_INTO_OUTBOX, COPY_OUT_OF_ARCHIVE, Category, DRAFT_MOVED_INTO_OUTBOX,
-    Directory, DownloadInFull, FOLDERS_NOT_DELETED_YET, FOLDERS_STAY_YET, Folder, FolderCounts, FolderKind, FollowUp, FollowUpsSettled,
-    GREY_CATEGORY, GoaAccount, GraphSwitch, HOLDS_ONLY, IMPORTED, INTO_ARCHIVE, INTO_OUTBOX, ImapStatus, MAX_CATEGORIES, MAX_FOLDER_DEPTH,
-    MAX_FOLDERS, MAX_FOLLOW_UP_AHEAD, MAX_RULES, MAX_SEARCH_FAVORITES, MAX_SEARCH_QUERY, MAX_SENT_COPIES_UNWANTED, MAX_SHARED, MAX_SNOOZE_AHEAD,
-    MAX_SNOOZE_REFUSALS, MOVED_INTO_OUTBOX, MailIdentity, Mailbox, OAuth, OAuthProvider, ONLY_SERVER_FOLDERS, PALETTE, Pending, PendingFollowUp,
-    Queued, SENT_COPY_UNWANTED_KEPT, SearchFavorite, Security, Server, ServerFavorites, ServerFolder, Settled, Snooze, categories_read_only_text,
-    category_key, lead_rank, leads, sort_as_listed,
+    Account, AccountKind, AsWritten, BETWEEN_MAILBOXES, COPY_INTO_ARCHIVE, COPY_INTO_OUTBOX, COPY_OUT_OF_ARCHIVE, Category, CategoryGuidance,
+    DRAFT_MOVED_INTO_OUTBOX, Directory, DownloadInFull, FOLDERS_NOT_DELETED_YET, FOLDERS_STAY_YET, Folder, FolderCounts, FolderKind, FollowUp,
+    FollowUpsSettled, GREY_CATEGORY, GoaAccount, GraphSwitch, HOLDS_ONLY, IMPORTED, INTO_ARCHIVE, INTO_OUTBOX, ImapStatus, MAX_CATEGORIES,
+    MAX_FOLDER_DEPTH, MAX_FOLDERS, MAX_FOLLOW_UP_AHEAD, MAX_RULES, MAX_SEARCH_FAVORITES, MAX_SEARCH_QUERY, MAX_SENT_COPIES_UNWANTED, MAX_SHARED,
+    MAX_SNOOZE_AHEAD, MAX_SNOOZE_REFUSALS, MOVED_INTO_OUTBOX, MailIdentity, Mailbox, OAuth, OAuthProvider, ONLY_SERVER_FOLDERS, PALETTE, Pending,
+    PendingFollowUp, Queued, SENT_COPY_UNWANTED_KEPT, SearchFavorite, Security, Server, ServerFavorites, ServerFolder, Settled, Snooze,
+    categories_read_only_text, category_key, lead_rank, leads, sort_as_listed,
 };
 pub use mailcraft_time as time;
 pub use message::{

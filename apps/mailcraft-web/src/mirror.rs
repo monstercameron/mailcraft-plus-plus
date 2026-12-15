@@ -29,6 +29,9 @@ pub(crate) async fn request(path: &str, body: Option<Value>, cancel: Arc<AtomicB
     let watch = crate::fetch::Watch::start(&w, cancel, Some(if path == "/tunnel/jev" { 30_000 } else { 160_000 })).map_err(|_| LOST)?;
     let h = Headers::new().map_err(|_| LOST)?;
     h.set("X-Personal-Mail", "1").map_err(|_| LOST)?;
+    if matches!(path, "/tunnel/jev" | "/tunnel/identity") {
+        crate::storage::guard_ai(&h)?;
+    }
     let init = RequestInit::new();
     init.set_cache(web_sys::RequestCache::NoStore);
     init.set_mode(web_sys::RequestMode::SameOrigin);

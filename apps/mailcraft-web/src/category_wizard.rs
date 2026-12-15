@@ -189,7 +189,7 @@ pub struct Wizard {
     problem: String,
 }
 impl Wizard {
-    pub fn scan(s: &Session, account: Id) -> Self {
+    pub fn scan(s: &Session, account: Id, excluded: &mailcraft_ui_egui::ScanExclusions) -> Self {
         let mb = &s.mailbox;
         let saved: Vec<_> = mb.categories_of(account).iter().map(|c| words(&c.name)).collect();
         let mut gaps: Vec<_> = TOPICS
@@ -214,7 +214,7 @@ impl Wizard {
             })
             .collect();
         let mut scanned = 0;
-        for m in mb.messages.values().filter(|m| m.account == account) {
+        for m in mb.messages.values().filter(|m| m.account == account && !excluded.matches(m)) {
             scanned += 1;
             let mut subject = words(&m.subject.chars().take(360).collect::<String>());
             let mut text = String::new();
@@ -276,7 +276,14 @@ impl Wizard {
         Ok(added)
     }
     /// Some(0) returns to Rules without changes.
-    pub fn ui(&mut self, s: &mut Session, account: Id, ui: &mut egui::Ui, ready: bool) -> Option<usize> {
+    pub fn ui(
+        &mut self,
+        s: &mut Session,
+        account: Id,
+        ui: &mut egui::Ui,
+        ready: bool,
+        excluded: &mailcraft_ui_egui::ScanExclusions,
+    ) -> Option<usize> {
         if self.opening != s.openings() || account != self.account {
             return Some(0);
         }
@@ -286,11 +293,7 @@ impl Wizard {
         if self.review {
             ui.label("Edit the category name and tell Jev what belongs there. Each rule uses a matching local folder. Existing messages stay where they are.");
         } else {
-            ui.label(format!(
-                "Loaded messages scanned  {}     Suggested categories  {}",
-                self.scanned,
-                self.suggestions.len()
-            ));
+            ui.label(format!("Loaded messages scanned  {}     Suggested categories  {}", self.scanned, self.suggestions.len()));
             ui.weak("Based on subjects and text already in memory. No downloads or AI calls. Counts are estimates and can overlap.");
         }
         ui.separator();
@@ -353,7 +356,7 @@ impl Wizard {
                     self.problem.clear();
                 }
                 if ui.button("Scan again").clicked() {
-                    *self = Self::scan(s, account);
+                    *self = Self::scan(s, account, excluded);
                 }
             }
             if ui.button("Cancel").clicked() {
@@ -373,12 +376,23 @@ mod tests {
         let a = mb.accounts[0].id;
         let f = mb.folder_of_kind(a, FolderKind::Inbox).unwrap();
         for subject in ["Password reset", "New sign-in", "Job alert", "Job alert", "Your invoice"] {
-            mb.add_message(Message { account: a, folder: f, subject: subject.into(), unfetched: true, ..Default::default() }).unwrap();
+            mb.add_message(Message {
+                account: a,
+                folder: f,
+                from: mailcraft_model::Address::new("", "private@example.org"),
+                subject: subject.into(),
+                unfetched: true,
+                ..Default::default()
+            })
+            .unwrap();
         }
         let mut s = Session::new(mb);
         neural::add(&mut s, a, "Careers", "Job applications", "#1A9BA6", None).unwrap();
         let rev = s.rev();
-        let mut w = Wizard::scan(&s, a);
+        let mut excluded = mailcraft_ui_egui::ScanExclusions::default();
+        excluded.add("private@example.org").unwrap();
+        assert_eq!(Wizard::scan(&s, a, &excluded).scanned, 0);
+        let mut w = Wizard::scan(&s, a, &Default::default());
         assert_eq!(s.rev(), rev);
         assert_eq!(w.scanned, 5);
         assert_eq!(w.suggestions.len(), 1);
@@ -389,7 +403,7 @@ mod tests {
         w.suggestions[0].name = "Login alerts".into();
         assert_eq!(w.save(&mut s).unwrap(), 1);
         assert_eq!(neural::labels(&s.mailbox, a).len(), 2);
-        assert!(Wizard::scan(&s, a).suggestions.is_empty());
+        assert!(Wizard::scan(&s, a, &Default::default()).suggestions.is_empty());
         assert!(s.mailbox.messages_in(f).all(|m| !m.read && m.unfetched));
     }
 }

@@ -30,33 +30,35 @@ mod page_tests;
 #[cfg(target_arch = "wasm32")]
 mod assistant;
 #[cfg(target_arch = "wasm32")]
-mod list_summaries;
+mod cache_events;
 #[cfg(target_arch = "wasm32")]
-mod server_files;
+mod category_wizard;
 #[cfg(target_arch = "wasm32")]
 mod fetch;
 #[cfg(target_arch = "wasm32")]
 mod jmap;
 #[cfg(target_arch = "wasm32")]
-mod push;
-#[cfg(target_arch = "wasm32")]
-mod relay;
+mod list_summaries;
 #[cfg(target_arch = "wasm32")]
 mod mirror;
-#[cfg(target_arch = "wasm32")]
-mod cache_events;
-#[cfg(target_arch = "wasm32")]
-mod snapshot;
 #[cfg(target_arch = "wasm32")]
 mod neural;
 #[cfg(target_arch = "wasm32")]
 mod neural_ui;
 #[cfg(target_arch = "wasm32")]
-mod category_wizard;
+mod push;
 #[cfg(target_arch = "wasm32")]
-mod spam;
+mod relay;
 #[cfg(target_arch = "wasm32")]
 mod rewrite;
+#[cfg(target_arch = "wasm32")]
+mod screen_lock;
+#[cfg(target_arch = "wasm32")]
+mod server_files;
+#[cfg(target_arch = "wasm32")]
+mod snapshot;
+#[cfg(target_arch = "wasm32")]
+mod spam;
 #[cfg(target_arch = "wasm32")]
 mod storage;
 #[cfg(target_arch = "wasm32")]

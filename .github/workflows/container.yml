@@ -80,6 +80,23 @@ jobs:
           [[ $(check /) == 401 ]]
           [[ $(check /store/mailbox) == 403 ]]
           [[ $(check /tunnel/events) == 403 ]]
+      - name: Export the tested Linux image for offline deployment
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        run: |
+          set -euo pipefail
+          docker image inspect --format '{{.Id}}' "$IMAGE" | tee image.id
+          docker save "$IMAGE" | gzip -1 > personal-mail-linux-amd64.tar.gz
+          sha256sum personal-mail-linux-amd64.tar.gz | tee image.sha256
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        with:
+          name: personal-mail-linux-amd64
+          retention-days: 7
+          compression-level: 0
+          path: |
+            personal-mail-linux-amd64.tar.gz
+            image.id
+            image.sha256
       - name: Publish the tested release to GitHub Container Registry
         if: github.event_name == 'push' && github.ref_type == 'tag'
         env:

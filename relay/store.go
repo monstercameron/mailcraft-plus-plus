@@ -57,6 +57,18 @@ func openStorage(path string, master []byte) (*storage, error) {
 	}
 	return s, nil
 }
+
+// The client owns the exclusion list. Reject stale clients before any provider
+// call, using only the revision of the encrypted preferences document.
+func (s *storage) preferencesCurrent(ctx context.Context, tag string) bool {
+	var current string
+	err := s.db.QueryRowContext(ctx, "SELECT rev FROM documents WHERE name='preferences'").Scan(&current)
+	if err == sql.ErrNoRows {
+		return tag == "" || tag == `"empty"`
+	}
+	return err == nil && tag != "" && tag == current
+}
+
 func (s *storage) readDoc(ctx context.Context, tx *sql.Tx, key string) (string, []byte, error) {
 	var rev string
 	var body []byte

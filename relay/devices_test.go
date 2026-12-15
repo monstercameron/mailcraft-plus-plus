@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
@@ -51,11 +52,12 @@ func TestOwnerStateAcrossDevices(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		req := httptest.NewRequest("GET", s.origin+"/", nil)
-		req.SetBasicAuth("owner", pass)
+		req := httptest.NewRequest("POST", s.origin+"/session/login", bytes.NewBufferString("password="+pass))
+		req.Header.Set("Origin", s.origin)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		w := httptest.NewRecorder()
 		s.ServeHTTP(w, req)
-		if w.Code != 200 {
+		if w.Code != http.StatusSeeOther {
 			t.Fatalf("login: %d", w.Code)
 		}
 		jar.SetCookies(req.URL, w.Result().Cookies())
@@ -106,6 +108,10 @@ func TestOwnerStateAcrossDevices(t *testing.T) {
 			}
 		}
 	}
+	previous := request(one, "preferences", "", "", 200).Header().Get("ETag")
+	if !s.store.preferencesCurrent(t.Context(), previous) {
+		t.Fatal("current settings blocked")
+	}
 	two := login()
 	verify(two)
 	for name, body := range docs {
@@ -117,6 +123,22 @@ func TestOwnerStateAcrossDevices(t *testing.T) {
 		request(two, name, tag, string(changed), 204)
 		request(one, name, tag, body, 412)
 		docs[name] = string(changed)
+	}
+	if s.store.preferencesCurrent(t.Context(), previous) {
+		t.Fatal("outdated AI settings accepted")
+	}
+	for _, endpoint := range []string{"/tunnel/jev", "/tunnel/llm", "/tunnel/identity"} {
+		req := httptest.NewRequest(http.MethodPost, s.origin+endpoint, bytes.NewBufferString("{}"))
+		req.Header.Set("Origin", s.origin)
+		req.Header.Set("X-Mail-Preferences", previous)
+		for _, c := range one.Cookies(req.URL) {
+			req.AddCookie(c)
+		}
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, req)
+		if w.Code != http.StatusConflict {
+			t.Fatalf("%s permitted stale settings: %d", endpoint, w.Code)
+		}
 	}
 	verify(login())
 	if err := s.store.db.Close(); err != nil {

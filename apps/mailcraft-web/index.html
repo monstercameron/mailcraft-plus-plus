@@ -12,7 +12,20 @@
   <link data-trunk rel="css" href="style.css" />
 </head>
 <body>
-  <canvas id="mailcraft_canvas"></canvas>
+  <div id="mailcraft_workspace">
+    <canvas id="mailcraft_canvas"></canvas>
+  </div>
+  <section id="mailcraft_shield" aria-label="Personal Mail" hidden>
+    <div>
+      <h1><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m3 6 9 7 9-7"/></svg>Personal Mail</h1>
+      <p id="mailcraft_lock_message" role="status" aria-live="polite">Checking your session…</p>
+      <form id="mailcraft_unlock" hidden>
+        <label for="mailcraft_secret">Owner password</label>
+        <input type="password" id="mailcraft_secret" autocomplete="current-password" maxlength="1024" required>
+        <button type="submit">Unlock</button>
+      </form>
+    </div>
+  </section>
   <div id="mailcraft_loading">Opening Personal Mail&hellip;</div>
 </body>
 </html>

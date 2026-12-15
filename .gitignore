@@ -91,6 +91,8 @@ apikey*.*
 auth.json
 cookies.*
 mail_key
+owner.hash
+__pycache__/
 /compose.override.*
 /docker-compose.override.*
 

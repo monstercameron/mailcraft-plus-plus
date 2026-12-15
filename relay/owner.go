@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: MIT
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"mime"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	sessionIdle     = 15 * time.Minute
+	sessionLifetime = 8 * time.Hour
+	maxSessions     = 12
+)
+
+type ownerSession struct {
+	id              string // Public generation identifier, never used as a credential.
+	until, hardStop time.Time
+	ctx             context.Context
+	cancel          context.CancelFunc
+	timer           *time.Timer
+}
+
+type ownerSessions struct {
+	mu       sync.Mutex
+	active   map[[32]byte]*ownerSession
+	attempt  sync.Mutex
+	failures int
+	reset    time.Time
+}
+
+func (s *relay) cookie(value string) *http.Cookie {
+	secure := strings.HasPrefix(s.origin, "https://")
+	name := "inbox_session"
+	if secure {
+		name = "__Host-inbox_session"
+	}
+	return &http.Cookie{Name: name, Value: value, Path: "/", HttpOnly: true, Secure: secure, SameSite: http.SameSiteStrictMode}
+}
+
+func (a *ownerSessions) revoke(key [32]byte) {
+	if old := a.active[key]; old != nil {
+		delete(a.active, key)
+		old.timer.Stop()
+		old.cancel()
+	}
+}
+
+// Timers are for cancelling open streams. Each request checks the deadline
+// independently, even if the timer was delayed while the machine slept.
+func (a *ownerSessions) schedule(key [32]byte, entry *ownerSession) {
+	entry.timer = time.AfterFunc(time.Until(entry.until), func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.active[key] == entry && !time.Now().Before(entry.until) {
+			a.revoke(key)
+		}
+	})
+}
+
+func (s *relay) login(w http.ResponseWriter, r *http.Request, key [32]byte) {
+	kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	form := kind == "application/x-www-form-urlencoded"
+	if s.verifier == nil || r.Method != "POST" || r.Header.Get("Origin") != s.origin || (!form && (kind != "application/json" || r.Header.Get("X-Personal-Mail") != "1")) {
+		http.Error(w, "Access denied", 403)
+		return
+	}
+	var creds struct {
+		Password string `json:"password"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 8192)
+	if form {
+		if r.ParseForm() != nil || len(r.PostForm["password"]) != 1 {
+			http.Error(w, "Invalid sign-in", 400)
+			return
+		}
+		creds.Password = r.PostForm.Get("password")
+	} else {
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		if dec.Decode(&creds) != nil || dec.Decode(new(any)) != io.EOF {
+			http.Error(w, "Invalid sign-in", 400)
+			return
+		}
+	}
+
+	a := &s.owners
+	if !a.attempt.TryLock() {
+		loginError(w, form, 429, "Another sign-in is in progress. Try again.")
+		return
+	}
+	defer a.attempt.Unlock()
+	now := time.Now()
+	if !now.Before(a.reset) {
+		a.failures = 0
+		a.reset = now.Add(time.Minute)
+	}
+	if a.failures >= 5 {
+		w.Header().Set("Retry-After", "60")
+		loginError(w, form, 429, "Too many attempts. Try again in a minute.")
+		return
+	}
+	if !s.verifier.matches(creds.Password) {
+		a.failures++
+		loginError(w, form, 401, "That password didn’t match. Try again.")
+		return
+	}
+	a.failures = 0
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.active == nil {
+		a.active = make(map[[32]byte]*ownerSession)
+	}
+	a.revoke(key)
+	if len(a.active) >= maxSessions {
+		// Only a successful owner login can displace a session.
+		var oldest [32]byte
+		var expiry time.Time
+		for k, v := range a.active {
+			if expiry.IsZero() || v.until.Before(expiry) {
+				oldest, expiry = k, v.until
+			}
+		}
+		a.revoke(oldest)
+	}
+	var token [32]byte
+	var id [16]byte
+	rand.Read(token[:])
+	rand.Read(id[:])
+	value := hex.EncodeToString(token[:])
+	digest := sha256.Sum256([]byte(value))
+	ctx, cancel := context.WithCancel(context.Background())
+	entry := &ownerSession{id: hex.EncodeToString(id[:]), until: now.Add(sessionIdle), hardStop: now.Add(sessionLifetime), ctx: ctx, cancel: cancel}
+	a.active[digest] = entry
+	a.schedule(digest, entry)
+	http.SetCookie(w, s.cookie(value))
+	if form {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	w.WriteHeader(204)
+}
+
+func loginError(w http.ResponseWriter, form bool, status int, message string) {
+	if form {
+		signInPage(w, status, message)
+	} else {
+		http.Error(w, message, status)
+	}
+}
+
+// A passwordless local preview has no meaningful lock. A password-enabled
+// site always requires a distinct signed-in session, including on loopback.
+func (s *relay) authorize(w http.ResponseWriter, r *http.Request) (valid, handled bool, lifetime context.Context) {
+	cookie, err := r.Cookie(s.cookie("").Name)
+	var key [32]byte
+	if err == nil {
+		key = sha256.Sum256([]byte(cookie.Value))
+	}
+	path := r.URL.Path
+	operation := strings.HasPrefix(path, "/session/")
+	if operation && r.URL.RawQuery != "" {
+		http.Error(w, "Access denied", 403)
+		return false, true, nil
+	}
+	if path == "/session/login" {
+		s.login(w, r, key)
+		return false, true, nil
+	}
+	a := &s.owners
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := time.Now()
+	entry := a.active[key]
+	if entry != nil && !now.Before(entry.until) {
+		a.revoke(key)
+		entry = nil
+	}
+	if s.verifier != nil {
+		valid = entry != nil
+		if valid {
+			lifetime = entry.ctx
+		}
+	} else {
+		valid = err == nil && equal(cookie.Value, s.session)
+	}
+	if !operation {
+		return valid, false, lifetime
+	}
+	if r.Header.Get("X-Personal-Mail") != "1" || (r.Header.Get("Origin") != "" && r.Header.Get("Origin") != s.origin) {
+		http.Error(w, "Access denied", 403)
+	} else if !valid {
+		http.Error(w, "Locked", 401)
+	} else if path == "/session/status" && r.Method == "GET" {
+		id := ""
+		remaining := int64(sessionIdle / time.Second)
+		absolute := int64(sessionLifetime / time.Second)
+		if entry != nil {
+			id = entry.id
+			remaining = int64(entry.until.Sub(now) / time.Second)
+			absolute = int64(entry.hardStop.Sub(now) / time.Second)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"lockable": s.verifier != nil, "idleSeconds": int64(sessionIdle / time.Second), "idleRemainingSeconds": remaining, "absoluteRemainingSeconds": absolute, "sessionId": id})
+	} else if entry == nil || r.Method != "POST" || r.Header.Get("Origin") != s.origin {
+		http.Error(w, "Access denied", 403)
+	} else if generation := r.Header.Get("X-Mail-Session"); generation != "" && generation != entry.id {
+		http.Error(w, "Session changed", 409)
+	} else if path == "/session/touch" {
+		// Only explicit user input renews the idle window. Mail sync never does.
+		entry.until = now.Add(sessionIdle)
+		if entry.until.After(entry.hardStop) {
+			entry.until = entry.hardStop
+		}
+		entry.timer.Stop()
+		a.schedule(key, entry)
+		w.WriteHeader(204)
+	} else if path == "/session/lock" {
+		a.revoke(key)
+		expired := s.cookie("")
+		expired.MaxAge = -1
+		http.SetCookie(w, expired)
+		w.WriteHeader(204)
+	} else {
+		http.NotFound(w, r)
+	}
+	return false, true, nil
+}

@@ -55,6 +55,11 @@ impl Target {
     fn capture(app: &MailApp, id: u64) -> Result<Self, &'static str> {
         let s = &app.session;
         let c = s.composing_by_id(id).ok_or(CHANGED)?;
+        if c.source.into_iter().chain(c.draft).chain(c.also.iter().copied()).filter_map(|id| s.mailbox.message(id)).any(|m| app.ui.scan_excluded(m))
+            || [&c.from, &c.to, &c.cc, &c.bcc, &c.reply_to].iter().any(|line| app.ui.never_scan.matches_list(line))
+        {
+            return Err("Rewrite is disabled for an address on the Never scan list.");
+        }
         if s.signature_edit.is_some()
             || c.encrypt == Some(true)
             || c.draft_sealed.is_some()
@@ -74,6 +79,9 @@ impl Target {
         let part: String = plain.chars().skip(from).take(to - from).collect();
         let from = from + part.chars().take_while(|c| c.is_whitespace()).count();
         let text = part.trim();
+        if mailcraft_ui_egui::reading::contains_code(text) {
+            return Err("Select text without codes or keys.");
+        }
         let len = text.chars().count();
         if len == 0 {
             return Err("Write some text in the message body first.");

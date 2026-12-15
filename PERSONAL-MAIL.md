@@ -29,7 +29,17 @@ The Windows preview uses [127.0.0.1:8772](http://127.0.0.1:8772/). The [sample m
 - Sending mail, running rules and using AI require the browser to be open. A disconnected tab holds unsaved edits only in memory. Keep the tab open and retry until storage confirms the update.
 - This is a private, single-owner build. Choose one browser tab for editing. The browser does not merge conflicting saves. This build has no multi-user isolation.
 
+## Reading tools
+
+**Identity Scanner** is off by default. Enable automatic incoming filtering and junk screening under **Home > Neural Mail Filter**, then choose **Identity Scanner**. Only incoming business, hiring, payment or access requests with a matching subject qualify after a low junk score or a legitimate second opinion. It skips known senders in the complete synced Inbox, common automated and personal addresses, protected messages and exclusions. It cannot see mail that has already left the synced Inbox. One lookup runs at a time. The Go relay sends Luna High a display name, business domain, topic and address comparison flags. This lookup omits full email addresses, bodies and subjects. Public web searches can use credits. Reviews require a completed search with citations and stay in encrypted storage. Public sources can be incomplete or misleading and cannot authenticate a sender.
+
+Open a message to look for upcoming dates and clearly labeled verification codes or product keys. Both checks run locally. **Copy** puts the complete value on the system clipboard, where clipboard history can retain it. The automatic AI paths skip excerpts with recognized credential patterns. Detection is heuristic, so use **Never scan** for sensitive correspondence.
+
+**Add to calendar** opens an appointment for review. Check the date and time zone before saving. A detected future day is remembered even if you skip the appointment. A **Reminder** row promotes the message in Inbox on the preceding day and the event day. Dismissing restores normal order without changing Gmail. Each day has its own dismissal. Older messages can accompany page one, with up to 32 extra reminder candidates. Reopen page one after a date change to refresh off-page candidates.
+
 ## Neural Mail Filter
+
+**Never scan** applies to exact, case-insensitive addresses in From, Reply-To, To, Cc and Bcc when available. Use **Use sender** to fill in the selected address and press **Add**. It skips automatic filtering, the model assistant, related draft rewrites, category suggestions and the two local detectors. To cover alternate sender aliases, add each one. Previous calls cannot be recalled. Regular Gmail sync, message rendering and search still work. A browser with stale preference revisions must reload before making new provider requests.
 
 Open **Home → Rules → Neural Mail Filter** or use **Home > Neural Mail Filter**. Start with the eight suggested local category and folder pairs or add your own. Under **Manage Rules**, enable a local rule with one category condition and one move action. Its name describes the topic. Rules with exceptions, extra actions, account changes or unsafe destinations are excluded. A category can also be used via an existing custom folder.
 
@@ -44,6 +54,35 @@ Choose **Filter newest 20** on the first Inbox page for a single batch, or selec
 **Ask Luna to review borderline junk** adds an optional second opinion. Jev scores of 80% through just under 98% send the same sender, subject and text excerpt to GPT-6 Luna via the Go relay. The second opinion can consume OpenAI API credits. No attachments, Jev scores or rules are submitted. At most two reviews run at once. A clear junk verdict uses MailCraft’s local Junk action. A legitimate verdict resumes normal category filing. Uncertain, invalid or failed reviews leave the message in Inbox. Lower scores follow ordinary filing. Scores at or above 98% keep the direct Jev decision. The review route requires the configured OpenAI Luna model and refuses alternative endpoints. Disable the review checkbox at any time to return to Jev alone.
 
 **Suggest categories** scans loaded mail in the current account, including local folders and the current Inbox page. It uses subjects, cached excerpts and available message text. It makes no storage or model requests of its own. It ranks a built-in English topic list by recurring matches, skips names and aliases already present, and requires at least two matching messages. Expand examples, select useful topics, and edit the names and descriptions in **Review**. **Add rules** creates matching local folders and saved MailCraft category rules that Jev uses on subsequent runs. Original messages stay in place.
+
+## Locking the screen
+
+On a password-protected server, enter the **Owner password** to open your mail. Use the padlock in the quick access toolbar to lock this browser without closing the tab. Tabs in the same browser profile share the cookie. Separately signed-in devices keep their own sessions. Go revokes the locked session, cancels its active tunnels and expires the cookie. Gmail background sync can continue on the server.
+
+The server locks sessions after 15 minutes without user activity or eight hours from sign-in. Background sync does not count as activity. After five failed sign-in attempts the single-owner login pauses for the remainder of a one-minute window. The browser uses a server-rendered password form and a fresh session cookie. It no longer uses browser-cached HTTP Basic credentials.
+
+A clean lock replaces the WebAssembly page with the sign-in page. If unsaved edits are present the browser shields the editor and requires authentication before resuming. Pending work can remain in browser memory. Do not reload a locked tab containing unsaved work. If the network is down, the cover can hide the app immediately but the server cannot receive a lock request until connectivity returns or the session expires. Use your operating system lock as well on a shared machine. MailCraft disables the application console logger. Browser developer tools may still show network activity and retain previous requests.
+
+On Windows, launch with ./Start-PersonalMail.ps1 -PasswordLock to choose the owner password in a masked prompt for that run. The default local development mode without RELAY_PASSWORD is for trusted loopback use only and has no password lock. Docker deployments on HTTPS require a separate strong owner password.
+
+### Recovering a forgotten owner password
+
+Linux deployments can use a mounted password verifier. On a new host, run these commands from the repository and leave `RELAY_PASSWORD` empty. Use the same Compose files for future updates. The project name is `personal-mail`. When migrating an existing installation, preserve its original project name and data volume.
+
+```sh
+sudo python3 deploy/owner-password.py --init
+docker compose -f compose.yaml -f deploy/owner.compose.yaml up --build -d
+```
+
+The tool prompts twice without echoing input. It writes only a random salt and a PBKDF2-HMAC-SHA256 verifier with 600,000 iterations in `/etc/personal-mail/auth/owner.hash`. The relay reads that directory through a read-only mount. Choose a unique password of at least 15 characters. Prefer a longer random password from a password manager.
+
+If you forget it, sign in to the host using your existing administrative SSH access and run the following command from the checkout.
+
+```sh
+sudo python3 deploy/owner-password.py --reset
+```
+
+The reset stops the running Personal Mail service, replaces the verifier and starts the service again. It invalidates previous sessions. Reconnect Gmail after signing back in. It cannot retrieve the old password, recover a lost database encryption key or recover unsaved edits. No reset endpoint is exposed to the web. For environments using `RELAY_PASSWORD` directly, replace that secret and recreate the service instead.
 
 ## Switching devices
 
@@ -79,7 +118,7 @@ For hosts that block outbound SMTP, set `MAIL_RECEIVE_ONLY=1` before starting th
 
 Serve the app at the root of a dedicated HTTPS hostname. Keep the port private. Configure your trusted reverse proxy to preserve the public Host header, support WebSocket upgrades, allow uploads up to 65 MiB, and disable response buffering for the streaming LLM route. Route all requests to the same instance. Use only a trusted private computer for the loopback default, which has no password challenge.
 
-Copy `.env.example` to an untracked `.env` beside `compose.yaml`. Set `MAIL_ORIGIN` to the exact public origin, such as `https://mail.example.org` without a trailing slash, and set `RELAY_PASSWORD` to a strong random password of at least 24 characters. Use the username `owner`. The relay refuses a non-loopback origin without HTTPS and a password. Do not expose the default loopback configuration publicly or rewrite the incoming Host to fake loopback. Use a persistent private browser profile.
+Copy `.env.example` to an untracked `.env` beside `compose.yaml`. Set `MAIL_ORIGIN` to the exact public origin, such as `https://mail.example.org` without a trailing slash, and set `RELAY_PASSWORD` to a strong random password of at least 24 characters. Enter the owner password in the sign-in form. The relay refuses a non-loopback origin without HTTPS and a password. Do not expose the default loopback configuration publicly or rewrite the incoming Host to fake loopback. Use a persistent private browser profile.
 
 ### Optional AI settings
 

@@ -55,6 +55,9 @@ pub struct Row {
     /// the group hides stays selected ([`Session::drop_folded_selection`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folded: Option<usize>,
+    /// The earliest actionable day in this row, including older thread members.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mail_reminder: Option<(Id, Date)>,
 }
 
 impl Row {
@@ -71,6 +74,7 @@ impl Row {
             under: None,
             open: false,
             folded: None,
+            mail_reminder: None,
         }
     }
 
@@ -403,6 +407,32 @@ pub(crate) fn lists(s: &Session, ids: &[Id]) -> std::collections::HashSet<Id> {
     ids.iter().copied().filter(|id| s.mailbox.message(*id).is_some_and(shows)).collect()
 }
 
+/// Local calendar days rather than rolling 24-hour windows. Only the Inbox
+/// promotes mail, and its current filter still determines which messages show.
+fn reminders(s: &Session) -> HashMap<Id, Date> {
+    let mut due = HashMap::<Id, Date>::new();
+    if s.mailbox.mail_date_reminders.is_empty()
+        || !s.view.search.trim().is_empty()
+        || !s.mailbox.folder(s.view.folder).is_some_and(|f| f.kind == FolderKind::Inbox)
+    {
+        return due;
+    }
+    let today = s.today();
+    let tomorrow = today.add_days(1);
+    let (a, b) = (today.iso(), tomorrow.iso());
+    for r in &s.mailbox.mail_date_reminders {
+        if !r.dismissed && (r.day == a || r.day == b) {
+            let date = if r.day == a { today } else { tomorrow };
+            due.entry(r.message).and_modify(|day| *day = date.min(*day)).or_insert(date);
+        }
+    }
+    due
+}
+
+#[cfg(test)]
+#[path = "mail_reminder_tests.rs"]
+mod mail_reminder_tests;
+
 /// The rows, for a search answered in part already: `decided` says whether each message the word
 /// index answered for matches (`Session::search_words`), and `searched` whether each whose body
 /// was brought in and let go of again while the search ran did (`Session::load_bodies_for_search`),
@@ -496,8 +526,21 @@ pub(crate) fn listing(
         sort_by_words(mb, &mut shown, s.view.sort, desc);
     }
 
+    let due = reminders(s);
+    let mut promoted = Vec::new();
     if s.view.sort == SortBy::Categories {
-        return (by_category(s, &shown, desc), kept_only, unfetched, unsearched);
+        // Promote once even when the message normally appears in several categories.
+        if !due.is_empty() {
+            shown.retain(|m| {
+                let Some(day) = due.get(&m.id) else { return true };
+                let mut row = Row::of(m, 0);
+                row.mail_reminder = Some((m.id, *day));
+                promoted.push(row);
+                false
+            });
+        }
+        promoted.extend(by_category(s, &shown, desc));
+        return (promoted, kept_only, unfetched, unsearched);
     }
 
     let mut out: Vec<Row> = Vec::new();
@@ -547,6 +590,23 @@ pub(crate) fn listing(
         out.extend(shown.iter().map(|m| Row::of(m, 0)));
     }
 
+    // Take the whole conversation, including any expanded children, before
+    // ordinary headings and folded groups. Never change a message's pin or date.
+    if !due.is_empty() {
+        let mut moving = false;
+        out.retain(|row| {
+            let mut reminder = None;
+            if row.under.is_none() {
+                reminder = row.members.iter().filter_map(|id| due.get(id).map(|day| (*id, *day))).min_by_key(|(_, day)| *day);
+                moving = reminder.is_some();
+            }
+            if moving {
+                promoted.push(Row { mail_reminder: reminder, ..row.clone() });
+            }
+            !moving
+        });
+    }
+
     // Show in Groups off: the sorted rows, no headings. (A message under its open conversation is
     // under its conversation's heading.) A row of each message `shown` has, in its order, is
     // that message's, without looking it up.
@@ -577,6 +637,10 @@ pub(crate) fn listing(
         if Query::parse(&s.view.search).is_empty() && s.view.sort != SortBy::Categories && s.prefs.collapsed_in(s.view.folder).next().is_some() {
             out = folded(s, out, &no_heading);
         }
+    }
+    if !promoted.is_empty() {
+        promoted.extend(out);
+        out = promoted;
     }
     (out, kept_only, unfetched, unsearched)
 }

@@ -36,7 +36,8 @@ type relay struct {
 	store        *storage
 	gmail        gmailSync
 	origin       string
-	password     string
+	verifier     *passwordVerifier
+	owners       ownerSessions
 	session      string
 	mailDial     func(context.Context, string) (net.Conn, error)
 	imap, smtp   string
@@ -47,6 +48,7 @@ type relay struct {
 	client       *http.Client
 	slots        chan struct{}
 	jevSlots     chan struct{}
+	identitySlot chan struct{}
 	root         string
 }
 
@@ -68,14 +70,21 @@ func mailDial(ctx context.Context, addr string) (net.Conn, error) {
 }
 
 func newRelay(root, origin, pass string) (*relay, error) {
+	verifier, err := environmentVerifier(pass)
+	if err != nil {
+		return nil, err
+	}
+	return protectedRelay(root, origin, verifier)
+}
+func protectedRelay(root, origin string, verifier *passwordVerifier) (*relay, error) {
 	u, err := url.Parse(origin)
 	if err != nil || u.User != nil || u.Host == "" || u.Scheme+"://"+u.Host != origin {
 		return nil, errors.New("expected a single origin without a path")
 	}
 	if u.Scheme == "http" && net.ParseIP(u.Hostname()).IsLoopback() {
 		// Local only, direct navigation issues a random session cookie.
-	} else if u.Scheme != "https" || len(pass) < 24 {
-		return nil, errors.New("external sites require HTTPS and a strong RELAY_PASSWORD (at least 24 characters)")
+	} else if u.Scheme != "https" || verifier == nil {
+		return nil, errors.New("external sites require HTTPS and an owner password")
 	}
 	token := make([]byte, 32)
 	if _, err := rand.Read(token); err != nil {
@@ -84,8 +93,8 @@ func newRelay(root, origin, pass string) (*relay, error) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = nil
 	tr.ResponseHeaderTimeout = 60 * time.Second
-	return &relay{origin: origin, root: root, password: pass, session: hex.EncodeToString(token),
-		imap: "imap.gmail.com:993", smtp: "smtp.gmail.com:465", mailDial: mailDial, slots: make(chan struct{}, 6), jevSlots: make(chan struct{}, 10),
+	return &relay{origin: origin, root: root, verifier: verifier, session: hex.EncodeToString(token),
+		imap: "imap.gmail.com:993", smtp: "smtp.gmail.com:465", mailDial: mailDial, slots: make(chan struct{}, 6), jevSlots: make(chan struct{}, 10), identitySlot: make(chan struct{}, 1),
 		client: &http.Client{Transport: tr, Timeout: 3 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 
@@ -114,8 +123,16 @@ func (s *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		deny()
 		return
 	}
-	cookie, err := r.Cookie("inbox_session")
-	valid := err == nil && equal(cookie.Value, s.session)
+	valid, handled, lifetime := s.authorize(w, r)
+	if handled {
+		return
+	}
+	if lifetime != nil {
+		ctx, cancel := context.WithCancel(r.Context())
+		stop := context.AfterFunc(lifetime, cancel)
+		defer func() { stop(); cancel() }()
+		r = r.WithContext(ctx)
+	}
 	// Browser-native downloads cannot add a custom header. The same-origin
 	// session, an opaque file id and a fixed download-only route are required.
 	if id, ok := strings.CutPrefix(r.URL.Path, "/download/"); ok {
@@ -180,12 +197,18 @@ func (s *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		slots := s.slots
 		if r.URL.Path == "/tunnel/jev" {
 			slots = s.jevSlots
+		} else if r.URL.Path == "/tunnel/identity" {
+			slots = s.identitySlot
 		}
 		select {
 		case slots <- struct{}{}:
 			defer func() { <-slots }()
 		default:
 			http.Error(w, "Busy", 429)
+			return
+		}
+		if (r.URL.Path == "/tunnel/jev" || r.URL.Path == "/tunnel/llm" || r.URL.Path == "/tunnel/identity") && s.store != nil && !s.store.preferencesCurrent(r.Context(), r.Header.Get("X-Mail-Preferences")) {
+			http.Error(w, "Settings changed. Open the latest settings before using AI.", http.StatusConflict)
 			return
 		}
 		switch r.URL.Path {
@@ -197,6 +220,8 @@ func (s *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			s.pipe(w, r, s.smtp)
+		case "/tunnel/identity":
+			s.identity(w, r)
 		case "/tunnel/llm":
 			s.model(w, r, s.llm)
 		case "/tunnel/jev":
@@ -211,19 +236,15 @@ func (s *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !valid {
-		if s.password != "" {
-			name, pass, ok := r.BasicAuth()
-			if !ok || name != "owner" || !equal(pass, s.password) {
-				w.Header().Set("WWW-Authenticate", `Basic realm="Personal mail"`)
-				http.Error(w, "Sign in", 401)
-				return
-			}
-		}
 		if r.URL.Path != "/" && r.URL.Path != "/index.html" {
 			deny()
 			return
 		}
-		http.SetCookie(w, &http.Cookie{Name: "inbox_session", Value: s.session, Path: "/", HttpOnly: true, Secure: strings.HasPrefix(s.origin, "https:"), SameSite: http.SameSiteStrictMode})
+		if s.verifier != nil {
+			signInPage(w, 401, "")
+			return
+		}
+		http.SetCookie(w, s.cookie(s.session))
 	}
 	name := strings.TrimPrefix(r.URL.Path, "/")
 	if name == "" {
@@ -397,7 +418,11 @@ func run() error {
 	if *public == "" {
 		*public = "http://" + *addr
 	}
-	s, err := newRelay(*root, *public, os.Getenv("RELAY_PASSWORD"))
+	verifier, err := loadOwner(os.Getenv("RELAY_PASSWORD_HASH_FILE"), os.Getenv("RELAY_PASSWORD"))
+	if err != nil {
+		return err
+	}
+	s, err := protectedRelay(*root, *public, verifier)
 	if err != nil {
 		return err
 	}

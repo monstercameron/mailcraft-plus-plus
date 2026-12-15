@@ -1,0 +1,15 @@
+# Use with compose.yaml on a Linux host. Requires a verifier created
+# with deploy/owner-password.py --init. Keep RELAY_PASSWORD unset.
+name: personal-mail
+services:
+  mail:
+    environment:
+      RELAY_PASSWORD: ""
+      RELAY_PASSWORD_HASH_FILE: /run/owner/owner.hash
+    volumes:
+      - type: bind
+        source: /etc/personal-mail/auth
+        target: /run/owner
+        read_only: true
+        bind:
+          create_host_path: false

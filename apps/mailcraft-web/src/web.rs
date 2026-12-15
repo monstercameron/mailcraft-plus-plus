@@ -35,7 +35,9 @@ thread_local! {
 }
 
 pub fn start() {
-    eframe::WebLogger::init(log::LevelFilter::Info).ok();
+    // Browser logs survive a lock when DevTools preserves messages. Never
+    // install a console logger for the mail client, including dependencies.
+    log::set_max_level(log::LevelFilter::Off);
     wasm_bindgen_futures::spawn_local(async {
         let Some(document) = web_sys::window().and_then(|w| w.document()) else {
             log::error!("no document");
@@ -45,6 +47,12 @@ pub fn start() {
             log::error!("missing <canvas id=\"{CANVAS_ID}\">");
             return;
         };
+        if crate::screen_lock::install().await.is_err() {
+            if let Some(el) = document.get_element_by_id(LOADING_ID) {
+                el.set_text_content(Some("Could not check your session. Reload Personal Mail to reconnect."));
+            }
+            return;
+        }
         // The JMAP accounts of the page that serves MailCraft, when it names some (`jmap.rs`).
         let hook = crate::jmap::Hook::read().map(Rc::new);
         if let Some(window) = web_sys::window() {
@@ -66,7 +74,10 @@ pub fn start() {
                 descriptor
             });
         }
-        let result = eframe::WebRunner::new()
+        let runner = eframe::WebRunner::new();
+        // WebRunner installs a hook which otherwise writes raw panic payloads to console.
+        std::panic::set_hook(Box::new(|_| crate::screen_lock::startup_error()));
+        let result = runner
             .start(
                 canvas,
                 options,
@@ -134,14 +145,23 @@ pub fn start() {
                     let locale = web_sys::window().and_then(|w| w.navigator().language());
                     let app = MailApp::opening(opening, first_prefs, locale);
                     let saved_ui = None;
-                    Ok(Box::new(WebShell { app, inbox, saved_ui, checked: 0.0, assistant: Default::default(), rewrite:Default::default(), list:Default::default(), files:Default::default() }))
+                    Ok(Box::new(WebShell {
+                        app,
+                        inbox,
+                        saved_ui,
+                        checked: 0.0,
+                        assistant: Default::default(),
+                        rewrite: Default::default(),
+                        list: Default::default(),
+                        files: Default::default(),
+                    }))
                 }),
             )
             .await;
         if let Some(el) = document.get_element_by_id(LOADING_ID) {
             match result {
                 Ok(()) => el.remove(),
-                Err(e) => el.set_inner_html(&format!("<p>MailCraft failed to start: {e:?}</p><p>A browser with WebGPU or WebGL2 is required.</p>")),
+                Err(_) => el.set_text_content(Some("Personal Mail could not start. Use a browser with WebGPU or WebGL2.")),
             }
         }
     });
@@ -151,10 +171,10 @@ pub fn writer() -> bool {
     !page::is_ephemeral(&query()) && matches!(stored_state(), StoredState::Kept)
 }
 pub fn clean() -> bool {
-    !UNSAVED.with(std::cell::Cell::get) && !crate::storage::pending() && crate::storage::status()=="Synced"
+    !UNSAVED.with(std::cell::Cell::get) && !crate::storage::pending() && crate::storage::status() == "Synced"
 }
 pub fn page_number() -> usize {
-    query().trim_start_matches('?').split('&').find_map(|s|s.strip_prefix("inbox=")?.parse::<usize>().ok()).unwrap_or(0).min(499)
+    query().trim_start_matches('?').split('&').find_map(|s| s.strip_prefix("inbox=")?.parse::<usize>().ok()).unwrap_or(0).min(499)
 }
 fn query() -> String {
     web_sys::window().and_then(|w| w.location().search().ok()).unwrap_or_default()
@@ -177,8 +197,8 @@ impl Store for Web {
         if key == crate::keep::MAILBOX_KEY {
             return Ok(crate::storage::mailbox());
         }
-        let unreadable = |detail: &dyn std::fmt::Debug| {
-            log::error!("the browser's storage couldn't be read: {detail:?}");
+        let unreadable = |_detail: &dyn std::fmt::Debug| {
+            log::error!("the browser's storage couldn't be read");
             mailcraft_ui_egui::opening::storage_unreadable_text()
         };
         let store = storage().ok_or_else(|| unreadable(&"no localStorage for the page"))?;
@@ -240,7 +260,7 @@ fn first_mailbox(_named: bool, lease: Lease) -> Arrival {
             Opened::Mailbox(mailbox) => Arrival::opened(mailbox, None),
             Opened::Nothing => Arrival::opened(fresh(), None),
             Opened::Held { why, original } => {
-                log::error!("the stored mailbox couldn't be read: {why}");
+                log::error!("the stored mailbox couldn't be read");
                 Arrival { trouble: Some(Trouble::StoredUnreadable { why, original }), ..Arrival::opened(fresh(), None) }
             }
         };
@@ -280,6 +300,9 @@ struct WebShell {
 
 impl eframe::App for WebShell {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if crate::screen_lock::covered() {
+            return;
+        }
         let dropped = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
         for f in dropped {
             let inbox = self.inbox.clone();
@@ -291,7 +314,7 @@ impl eframe::App for WebShell {
                         inbox.lock().unwrap_or_else(|e| e.into_inner()).push(Delivered::dropped(name, bytes));
                         ctx.request_repaint();
                     }
-                    Err(e) => log::error!("couldn't read dropped file {name}: {e}"),
+                    Err(_) => log::error!("couldn't read dropped file"),
                 }
             });
         }
@@ -309,22 +332,32 @@ impl eframe::App for WebShell {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if crate::screen_lock::covered() {
+            return;
+        }
         self.assistant.ui(&mut self.app, ui, page::is_ephemeral(&query()));
-        let mut activity=mailcraft_ui_egui::message_activity::MessageActivity::default();
+        let mut activity = mailcraft_ui_egui::message_activity::MessageActivity::default();
         self.assistant.activity(&mut activity);
-        self.list.activity(&self.app,&mut activity);
+        self.list.activity(&self.app, &mut activity);
         activity.publish(ui.ctx());
         self.app.ui(ui);
+        crate::screen_lock::action(ui.ctx(), &mut self.app);
+        if crate::screen_lock::covered() {
+            return;
+        }
         self.list.update(&mut self.app, ui.ctx());
-        self.files.ui(&self.app,ui.ctx());
-        self.rewrite.ui(&mut self.app,ui.ctx());
+        self.files.ui(&self.app, ui.ctx());
+        self.rewrite.ui(&mut self.app, ui.ctx());
         open_links(ui.ctx());
 
         // Capture changes after the widgets handle the click, including when
         // the browser goes idle immediately afterwards. Background changes
         // use the same path, without serializing on every animation frame.
         let now = mailcraft_ui_egui::now_ms();
-        let commit = ui.input(|i| i.pointer.any_released() || i.events.iter().any(|event| matches!(event, egui::Event::Key { pressed:false, .. } | egui::Event::WindowFocused(false))));
+        let commit = ui.input(|i| {
+            i.pointer.any_released()
+                || i.events.iter().any(|event| matches!(event, egui::Event::Key { pressed: false, .. } | egui::Event::WindowFocused(false)))
+        });
         if (commit || now - self.checked >= 1000.) && !self.app.is_opening() && writer() {
             self.checked = now;
             if let Some(saved) = &self.saved_ui
@@ -417,7 +450,7 @@ fn services(inbox: Inbox, ctx: egui::Context) -> Services {
                     read.push(match read_file(file.inner()).await {
                         Ok(bytes) => Delivered::picked(name, bytes, &picked_for, asking, pick),
                         Err(e) => {
-                            log::error!("couldn't read picked file {name}: {e}");
+                            log::error!("couldn't read picked file");
                             Delivered::unread(name.clone(), Unread::Failed(e), &picked_for, asking, pick)
                         }
                     });
@@ -438,10 +471,7 @@ fn services(inbox: Inbox, ctx: egui::Context) -> Services {
             Box::new(|| Web.get(crate::keep::MAILBOX_KEY).map(|text| text.map(String::into_bytes)))
                 as Box<dyn Fn() -> Result<Option<Vec<u8>>, String>>
         }),
-        stored_present: (!page::is_ephemeral(&query())).then(|| {
-            Box::new(crate::storage::mailbox_present)
-                as Box<dyn Fn() -> bool>
-        }),
+        stored_present: (!page::is_ephemeral(&query())).then(|| Box::new(crate::storage::mailbox_present) as Box<dyn Fn() -> bool>),
         stored_state: Some(Box::new(stored_state)),
         // Another mailbox in the window without the copy, or before this tab kept the stored
         // one: never saved over it without the owner's replace (`Keeper::swapped`).
@@ -507,8 +537,8 @@ fn load_face(ctx: &egui::Context, file: &'static str) {
                     }
                 }
             }
-            Err(e) => {
-                log::error!("couldn't fetch {file}: {e}");
+            Err(_) => {
+                log::error!("couldn't fetch bundled font");
                 REQUESTED.set(false);
             }
         }
@@ -636,8 +666,8 @@ fn request_lease(if_available: bool, answer: impl FnOnce(bool) + 'static, refuse
         request.call3(&locks, &LEASE.into(), &options, &held).ok()?.dyn_into().ok()
     };
     let Some(requested) = request() else { return false };
-    let refused = wasm_bindgen::closure::Closure::once_into_js(move |why: wasm_bindgen::JsValue| {
-        log::warn!("the browser refused its lock: {why:?}");
+    let refused = wasm_bindgen::closure::Closure::once_into_js(move |_: wasm_bindgen::JsValue| {
+        log::warn!("the browser refused its lock");
         refused();
     });
     let _ = js_sys::Reflect::get(&requested, &"catch".into())

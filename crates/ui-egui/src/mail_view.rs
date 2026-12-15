@@ -18,6 +18,7 @@ use crate::widgets::{OVERLAY_SCROLL_INSET, overlay_scroll_style, scroll_ink};
 use crate::{MailApp, icons};
 
 pub(crate) mod columns;
+mod mail_reminders;
 mod server_rows;
 
 /// What a drag out of the message list carries: the messages to file in the folder they are
@@ -111,6 +112,7 @@ fn drag_ghost(ui: &Ui) {
 }
 
 pub fn show(app: &mut MailApp, ui: &mut Ui) {
+    mail_reminders::refresh(app, ui.ctx());
     let t = Tokens::get(ui.ctx());
     drag_ghost(ui);
     if app.session.view.folder_pane {
@@ -829,7 +831,7 @@ fn list_body(app: &mut MailApp, ui: &mut Ui, in_columns: bool) {
     let mut y = 0.0f32;
     let mut nth = 0usize;
     for row in rows.iter() {
-        if row.group.is_some() {
+        if row.group.is_some() || row.mail_reminder.is_some() {
             y += GROUP_H;
             nth = 0;
         }
@@ -889,7 +891,7 @@ fn list_body(app: &mut MailApp, ui: &mut Ui, in_columns: bool) {
             && let Some(i) = rows.iter().position(|r| Some((r.id, r.copy)) == focus)
             && let (Some(top), Some(row)) = (tops.get(i).copied(), rows.get(i))
         {
-            let above = if row.group.is_some() { GROUP_H } else { 0.0 };
+            let above = if row.group.is_some() || row.mail_reminder.is_some() { GROUP_H } else { 0.0 };
             let below = if row.folded.is_some() { 0.0 } else { row_h };
             let rect = Rect::from_min_max(pos2(origin.x, origin.y + top - above), pos2(origin.x + width, origin.y + top + below));
             ui.scroll_to_rect(rect, centered.then_some(egui::Align::Center));
@@ -908,7 +910,10 @@ fn list_body(app: &mut MailApp, ui: &mut Ui, in_columns: bool) {
             if top - GROUP_H > viewport.max.y {
                 break;
             }
-            if let Some(group) = &row.group {
+            if let Some((message, day)) = row.mail_reminder {
+                let gr = Rect::from_min_max(pos2(origin.x + ROW_INSET, origin.y + top - GROUP_H), pos2(origin.x + width, origin.y + top));
+                mail_reminders::label(app, ui, message, day, gr, &t);
+            } else if let Some(group) = &row.group {
                 // Text on the list itself: no bar, no box.
                 let gr = Rect::from_min_max(pos2(origin.x + ROW_INSET, origin.y + top - GROUP_H), pos2(origin.x + width, origin.y + top));
                 group_heading(app, ui, row, group, gr, &drawn, focus, &t);
@@ -1246,7 +1251,7 @@ fn message_row_content(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, lo
     let said = (lines > 0).then(|| {
         let original = || preview(ui, words_of, usize::from(lines) * 200, |m, n| mailcraft_engine::list::row_preview(&app.session, m, n));
         #[cfg(target_arch = "wasm32")]
-        if !m.draft && !m.parts_sealed && !m.has_original() && !m.looks_protected() {
+        if !app.ui.scan_excluded(&m) && !m.draft && !m.parts_sealed && !m.has_original() && !m.looks_protected() {
             // The host consumes only visible cache misses. Rows just outside the viewport
             // are laid out for scrolling too, but should never trigger a download or AI call.
             let request = || {
@@ -1936,6 +1941,8 @@ mod from_sender_menu_tests;
 mod hidden_selection_tests;
 #[cfg(test)]
 mod list_height_tests;
+#[cfg(test)]
+mod mail_reminder_tests;
 #[cfg(test)]
 mod open_conversation_tests;
 #[cfg(test)]

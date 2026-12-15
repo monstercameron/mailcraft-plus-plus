@@ -4,7 +4,7 @@
 
 We built **Personal Mail** on [MailCraft](https://github.com/UCSLabs/mailcraft). It's a self-hosted web app for one Gmail account. **TypeSafe Jev** sorts incoming mail using categories you define. **GPT-6 Luna** writes two-line summaries, helps with replies and gives questionable junk a second look. You can use the inbox with both switched off.
 
-[Run it locally](#try-it-locally) · [See what changed](#what-we-changed-in-mailcraft) · [Check what goes to each model](#what-leaves-the-server) · [Deploy with Docker](#deploy-on-your-own-host) · [Version 0.1.2](VERSION)
+[Run it locally](#try-it-locally) · [See what changed](#what-we-changed-in-mailcraft) · [Check what goes to each model](#what-leaves-the-server) · [Deploy with Docker](#deploy-on-your-own-host) · [Version 0.2.0](VERSION)
 
 ## See the deadline before you open the email
 
@@ -44,6 +44,14 @@ Enable **Move likely spam to Junk E-mail**, then **Ask Luna to review borderline
 | 80% to below 98% | Ask Luna. Confirmed junk goes to local Junk. Legitimate mail goes through filing. Uncertain answers, invalid results and timeouts leave the message in Inbox. |
 | 98% or higher | Move directly to local Junk. Use **Not Junk** to correct a mistake. |
 
+## Act on the email while you read it
+
+- **Add to calendar.** Open a message that mentions a future date. Check the original phrase and local time, then open a prefilled appointment. You decide whether to save it. No one is invited automatically.
+- **Reminders.** When a date has been detected, the message rises to the top of Inbox the day before and stays through the event day. **Dismiss** returns it to the usual order. Another date in the same email can still surface later.
+- **Identity Scanner.** Opt in under Neural Mail Filter to research consequential first contacts. After junk screening, Luna checks a professional name and company domain against the official site, public LinkedIn pages and listings. Read a short assessment with sources above the message. Verify sensitive requests independently.
+- **Quick copy.** View full verification codes and product keys in the reading pane and click **Copy** to copy the displayed value. The detector runs locally. Treat clipboard history as sensitive.
+- **Never scan.** Add an exact address in **Home → Neural Mail Filter → Never scan**. Matched messages skip both model providers and local suggestions, dates and code detection. The address list follows you to your other devices.
+
 ## Rewrite just the part you selected
 
 Highlight a sentence in a draft and right-click **Rewrite → Shorten**.
@@ -60,6 +68,7 @@ We kept the Rust mail engine, command ribbon, reading pane and rule system. We a
 - **A browser client with a small Go server.** MailCraft runs as WebAssembly. Go handles Gmail connections, storage and model traffic. Provider keys stay on the server.
 - **A bounded inbox.** The browser loads up to 200 Inbox positions per page and fetches bodies on demand. Go gradually fills an encrypted SQLite cache and manages a separate 1 GB attachment cache. Search covers the loaded mail.
 - **The same setup on another computer.** Sign in to the same server and your last saved theme, layout, Summary toggle, junk settings, categories and Jev refinements follow you. Wait for **Encrypted · Saved** before switching devices.
+- **Lock the tab.** On a password-protected server, click the padlock when you step away. The server ends access after 15 minutes of inactivity or eight hours from sign-in. [How locking works](PERSONAL-MAIL.md#locking-the-screen)
 - **Live updates.** Go checks Gmail about every five minutes, or sooner with **Sync Inbox**, and pushes changes to the open app over a WebSocket. Go can keep syncing with the browser closed. Jev catches up when you return.
 - **Background filing.** Up to ten Jev requests run concurrently. Each has a 30-second timeout. Failed incoming jobs retry after 3, 9, 27 seconds and so on, up to a 15-minute interval. The encrypted queue survives a reload.
 - **One activity indicator per message.** Hover the spinner beside a sender to see which jobs are running, even when filtering and summarizing overlap. A quiet footer notice flags exhausted AI credits.
@@ -113,9 +122,9 @@ For your own mail, open [Personal Mail](http://127.0.0.1:8772/), choose **Connec
 ## Deploy on your own host
 
 1. Check outbound access to Gmail IMAP on port 993 and SMTP on 465. If the host blocks SMTP, set `MAIL_RECEIVE_ONLY=1` in `.env` before starting the service. This skips the SMTP sign-in check, displays a receive-only status and rejects outgoing sends.
-2. Set `MAIL_ORIGIN` to your exact HTTPS origin and `RELAY_PASSWORD` to a unique random value of at least 24 characters. Use the login name `owner`.
+2. Set `MAIL_ORIGIN` to your exact HTTPS origin. For Linux, use [a mounted password verifier and SSH recovery](PERSONAL-MAIL.md#recovering-a-forgotten-owner-password). Alternatively set `RELAY_PASSWORD` to a unique random value of at least 24 characters.
 3. Keep port 8772 on loopback. Put a reverse proxy in front of it, preserve the Host header and support WebSocket upgrades. Follow the [HTTPS and storage guide](PERSONAL-MAIL.md#private-https-site) before making it reachable.
-4. Use the source build above or, once published, a versioned GitHub Container Registry image. For release `v0.1.2` the image name is `ghcr.io/monstercameron/mailcraft-plus-plus:0.1.2`. Verify the image digest before deploying.
+4. Use the source build above or, once published, a versioned GitHub Container Registry image. For release `v0.2.0` the image name is `ghcr.io/monstercameron/mailcraft-plus-plus:0.2.0`. Verify the image digest before deploying.
 
 ## Build on it
 

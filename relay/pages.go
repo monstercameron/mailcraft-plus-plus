@@ -13,6 +13,7 @@ import (
 	"net/mail"
 	"sort"
 	"strings"
+	"time"
 )
 
 const inboxPageSize = 200
@@ -289,6 +290,58 @@ func pageTag(rev string, page int, raw []byte) string {
 	h.Write(raw)
 	return fmt.Sprintf("\"%x\"", h.Sum(nil))
 }
+
+// Preserve the normal 200-position window. A bounded number of older
+// messages with reminders can travel with page zero. MailCraft decides
+// which are due in its local timezone and how they should be displayed.
+func reminderPins(doc *mailboxDoc, pins map[uint64]bool, now time.Time) {
+	raw := doc.fields["mailDateReminders"]
+	if len(raw) == 0 {
+		return
+	}
+	type reminder struct {
+		Message   uint64
+		Day       string
+		Dismissed bool
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('[') {
+		return
+	}
+	lower := now.UTC().AddDate(0, 0, -1).Format(time.DateOnly)
+	upper := now.UTC().AddDate(0, 0, 2).Format(time.DateOnly)
+	days := map[uint64]string{}
+	for n := 0; dec.More() && n < 4096; n++ {
+		var r reminder
+		if err := dec.Decode(&r); err != nil {
+			return
+		}
+		if r.Dismissed || r.Message == 0 || len(r.Day) != 10 || r.Day < lower || r.Day > upper {
+			continue
+		}
+		if _, err := time.Parse(time.DateOnly, r.Day); err != nil {
+			continue
+		}
+		if previous, ok := days[r.Message]; !ok || r.Day < previous {
+			days[r.Message] = r.Day
+		}
+	}
+	type due struct {
+		id  uint64
+		day string
+	}
+	candidates := make([]due, 0, len(days))
+	for _, slot := range doc.slots[min(inboxPageSize, len(doc.slots)):] {
+		if day, ok := days[slot.id]; ok && !pins[slot.id] {
+			candidates = append(candidates, due{slot.id, day})
+		}
+	}
+	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].day < candidates[j].day })
+	for _, row := range candidates[:min(len(candidates), 32)] {
+		pins[row.id] = true
+	}
+}
+
 func project(base []byte, rev string, page int) (*pageView, error) {
 	doc, e := parseDoc(base)
 	if e != nil {
@@ -331,6 +384,9 @@ func project(base []byte, rev string, page int) (*pageView, error) {
 		for _, m := range fresh[:min(len(fresh), 32)] {
 			pins[m.id] = true
 		}
+	}
+	if page == 0 {
+		reminderPins(doc, pins, time.Now())
 	}
 	for i, m := range doc.slots {
 		if (i < a || i >= b) && !pins[m.id] {

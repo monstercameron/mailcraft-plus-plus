@@ -290,6 +290,8 @@ mod printing_tests;
 mod problem_log;
 mod read_delay;
 pub mod reading;
+mod scan_exclusions;
+pub use scan_exclusions::ScanExclusions;
 mod recent_attachments;
 mod reminder_dialog;
 mod reminders;
@@ -1143,11 +1145,15 @@ fn switched(p: &serde_json::Value, now: bool) -> Result<bool, String> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UiState {
+    #[serde(skip_serializing_if = "ScanExclusions::is_empty")]
+    pub never_scan: ScanExclusions,
     /// Explicit opt-in for new arrivals on this browser host. Account, UIDVALIDITY, last UID.
     #[cfg(target_arch = "wasm32")]
     pub neural_after: Option<(Id, u32, u32)>,
     #[cfg(target_arch = "wasm32")]
     pub neural_spam: bool,
+    #[cfg(target_arch = "wasm32")]
+    pub identity_scan: bool,
     #[cfg(target_arch = "wasm32")]
     pub neural_luna_review: bool,
     #[cfg(target_arch = "wasm32")]
@@ -1351,9 +1357,12 @@ impl Default for UiState {
             #[cfg(target_arch = "wasm32")]
             neural_spam: false,
             #[cfg(target_arch = "wasm32")]
+            identity_scan: false,
+            #[cfg(target_arch = "wasm32")]
             neural_luna_review: false,
             #[cfg(target_arch = "wasm32")]
             list_summaries: false,
+            never_scan: ScanExclusions::default(),
             tab: "Home".into(),
             backstage: false,
             backstage_page: "info".into(),

@@ -41,7 +41,7 @@ func TestIncomingBrowser(t *testing.T) {
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/jev" {
 			var req struct{ Input []mailPrompt }
-			if json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Input) == 0 {
+			if json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Input) < 2 {
 				w.WriteHeader(400)
 				return
 			}
@@ -50,7 +50,8 @@ func TestIncomingBrowser(t *testing.T) {
 				fmt.Fprint(w, `{"error":{"code":"credit_balance_exhausted"}}`)
 				return
 			}
-			content := "Please send the revised agenda by Friday."
+			// Make the interactive fixture show exactly which edits reached the model boundary.
+			content := "Demo only. Received text (no live model connected)\n\n" + req.Input[len(req.Input)-1].Content
 			if strings.Contains(req.Input[0].Content, "Independently review") {
 				content = "UNSURE"
 				if strings.Contains(req.Input[1].Content, "Notice 4") {

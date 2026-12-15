@@ -1,4 +1,5 @@
 # Local development launch. Docker Compose is the deployment path.
+param([switch]$PasswordLock)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 if (-not (Test-Path -LiteralPath 'dist/web/index.html')) {
@@ -14,9 +15,19 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Could not build the Go relay.' }
 } finally { Pop-Location }
 # Read only the named provider credentials after building. Never copy the shared file.
+$priorOwner = $env:RELAY_PASSWORD
 $priorJev = $env:TYPESAFE_API_KEY
 $priorOpenAI = $env:OPENAI_API_KEY
 try {
+    if ($PasswordLock) {
+        $owner = Read-Host -Prompt 'Owner password for this run (at least 24 characters)' -AsSecureString
+        try {
+            if ($owner.Length -lt 24) { throw 'Choose a password of at least 24 characters.' }
+            $env:RELAY_PASSWORD = [Net.NetworkCredential]::new('', $owner).Password
+        } finally {
+            $owner.Dispose()
+        }
+    }
     $keyFile = Join-Path ([Environment]::GetFolderPath('Desktop')) 'shared\api keys.md'
     $needOpenAI = -not $priorOpenAI -and -not $env:LLM_ENDPOINT
     if ((-not $priorJev -or $needOpenAI) -and (Test-Path -LiteralPath $keyFile)) {
@@ -35,6 +46,7 @@ try {
     }
     & .\target\personal-mail.exe -root dist/web -db data/inbox.sqlite
 } finally {
+    $env:RELAY_PASSWORD = $priorOwner
     $env:TYPESAFE_API_KEY = $priorJev
     $env:OPENAI_API_KEY = $priorOpenAI
 }

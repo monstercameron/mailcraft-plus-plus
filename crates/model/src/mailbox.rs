@@ -1546,6 +1546,11 @@ pub struct Mailbox {
     /// Private classifier guidance for individual local category rules.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub neural_guidance: Vec<CategoryGuidance>,
+    /// Local Inbox reminders, including dismissed days until they expire.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::load_limit::capped_vec")]
+    pub mail_date_reminders: Vec<crate::MailDateReminder>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::load_limit::capped_vec")]
+    pub identity_reviews: Vec<crate::IdentityReview>,
     /// File format version.
     pub version: u32,
     /// A tag of this mailbox's own, made once and kept in its file, that the markers its drafts
@@ -1820,6 +1825,8 @@ impl Default for Mailbox {
             #[cfg(target_arch = "wasm32")]
             neural_queue: None,
             neural_guidance: Vec::new(),
+            mail_date_reminders: Vec::new(),
+            identity_reviews: Vec::new(),
             version: 1,
             draft_tag: String::new(),
             clear_markers: Vec::new(),

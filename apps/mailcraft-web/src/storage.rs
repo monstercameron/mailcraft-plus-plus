@@ -51,6 +51,16 @@ pub fn mailbox_present() -> bool {
 pub fn mailbox() -> Option<String> {
     MAILBOX.with_borrow(|d| d.value.as_deref().map(str::to_owned))
 }
+/// An out-of-date browser must not send provider requests using an old exclusion list.
+pub(crate) fn guard_ai(headers: &Headers) -> Result<()> {
+    PREFS.with_borrow(|p| {
+        if !p.loaded || p.dirty || p.conflict || p.problem.is_some() {
+            return Err("Wait for settings to sync before using AI.");
+        }
+        headers.set("X-Mail-Preferences", &p.rev).map_err(|_| OFFLINE)
+    })
+}
+
 pub fn prefs() -> Option<String> {
     PREFS.with_borrow(|d| d.value.as_deref().map(str::to_owned))
 }

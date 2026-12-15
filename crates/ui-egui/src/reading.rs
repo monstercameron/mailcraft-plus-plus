@@ -43,6 +43,9 @@ pub(crate) mod images;
 #[cfg(test)]
 mod images_tests;
 mod invitation;
+mod mail_dates;
+mod quick_codes;
+pub use quick_codes::{contains_code, contains_message_code};
 #[cfg(test)]
 mod picture_rgba_tests;
 // Readable from `crate::fonts`' tests, which lay a message out to see what it is drawn in.
@@ -100,6 +103,8 @@ use crate::{MailApp, icons};
 /// is next shown; what is on its way is not waited for, and not kept.
 pub(crate) fn let_go(app: &mut MailApp, ctx: &egui::Context) {
     view::Store::let_go(ctx);
+    mail_dates::forget(ctx);
+    quick_codes::forget(ctx);
     app.remote_pictures.let_go(ctx);
     // A message being written keeps the faces its fonts were read for: it is laid out again with
     // every keystroke, and a face dropped under it would be read all over again (#1493).
@@ -341,6 +346,44 @@ pub fn show_message(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, place: Pla
                             egui::Stroke::new(2., tint),
                         );
                         ui.add_space(14.);
+                    }
+                    if matches!(place, Place::Pane | Place::Window(_))
+                        && stored
+                        && !m.draft
+                        && !m.unfetched
+                        && !m.parts_sealed
+                        && !m.has_original()
+                        && !m.body_is_kept()
+                        && !m.kept.as_ref().is_some_and(|k| k.failed)
+                        && !app.ui.scan_excluded(m)
+                        && !m.looks_protected()
+                    {
+                        let width = (room.width() - 56.).clamp(48., MAX_BODY_WIDTH);
+                        #[cfg(target_arch = "wasm32")]
+                        if !app.session.mailbox.in_junk(m.folder)
+                            && let Some(review) = app.session.mailbox.identity_reviews.iter().find(|r| r.message == m.id && r.sender == m.from.email)
+                        {
+                            egui::Frame::NONE.fill(ui.visuals().faint_bg_color).corner_radius(5.).inner_margin(10.).show(ui, |ui| {
+                                ui.set_width((width - 20.).max(24.));
+                                ui.label(egui::RichText::new(tl!("Identity Scanner")).font(semibold(13.)));
+                                ui.add(egui::Label::new(review.summary.chars().take(1200).collect::<String>()).wrap().selectable(true));
+                                ui.small(tl!("AI research can be wrong. Confirm sensitive requests independently."));
+                                ui.horizontal_wrapped(|ui| {
+                                    for url in review.sources.iter().take(6) {
+                                        if let Some(host) = url.strip_prefix("https://").and_then(|s| s.split('/').next())
+                                            && url.len() <= 1024
+                                            && host.contains('.')
+                                            && host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+                                        {
+                                            ui.hyperlink_to(host, url);
+                                        }
+                                    }
+                                });
+                            });
+                            ui.add_space(10.);
+                        }
+                        quick_codes::show(app, ui, m, place, width);
+                        mail_dates::show(app, ui, m, place, width);
                     }
                     view::show(app, ui, m, place, access);
                 });
@@ -617,6 +660,7 @@ fn header(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, place: Place, pictur
                 #[cfg(target_arch = "wasm32")]
                 for (icon, name, rewrite) in tools {
                     let ready = m.id != 0
+                        && !app.ui.scan_excluded(m)
                         && app.session.sel.messages.len() == 1
                         && !m.only_a_part_here()
                         && !m.draft

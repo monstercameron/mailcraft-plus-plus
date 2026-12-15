@@ -387,6 +387,18 @@ pub fn title_bar(app: &mut MailApp, ui: &mut Ui) {
                 qat_button(ui, app, "undo", undo.trim(), "edit.undo");
                 let redo = crate::i18n::fmt(tl!("Redo {what}"), &[("what", tl!(app.session.redo_label().unwrap_or("")))]);
                 qat_button(ui, app, "redo", redo.trim(), "edit.redo");
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let (rect, lock) = ui.allocate_exact_size(vec2(QAT_BUTTON, QAT_BUTTON.min(ui.available_height())), Sense::click());
+                    if lock.hovered() {
+                        ui.painter().rect_filled(rect, 4.0, if lock.is_pointer_button_down_on() { t.pressed } else { t.hover });
+                    }
+                    icons::paint(ui.painter(), Rect::from_center_size(rect.center(), vec2(16., 16.)), "lock", t.icon, t.accent);
+                    lock.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Lock Personal Mail"));
+                    if lock.on_hover_text("Lock Personal Mail").clicked() {
+                        ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("personal-lock"), true));
+                    }
+                }
                 qat_end = ui.min_rect().max.x;
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // The account in use.

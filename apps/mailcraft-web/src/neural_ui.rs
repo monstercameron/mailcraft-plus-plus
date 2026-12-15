@@ -19,6 +19,8 @@ use std::{
         mpsc,
     },
 };
+#[path = "identity.rs"]
+mod identity;
 type Result<T> = std::result::Result<T, String>;
 enum Screening {
     Scored(Option<f64>),
@@ -50,6 +52,9 @@ struct Job {
 }
 #[derive(Default)]
 pub struct Filter {
+    identities: identity::Scanner,
+    exclusion: String,
+    exclusion_note: &'static str,
     wizard: Option<crate::category_wizard::Wizard>,
     pub open: bool,
     editor: Option<CategoryEditor>,
@@ -185,6 +190,7 @@ impl Filter {
         }
     }
     pub fn activity(&self, rows: &mut mailcraft_ui_egui::message_activity::MessageActivity) {
+        self.identities.activity(rows);
         for job in &self.active {
             if job.waiting.is_none() {
                 rows.report(job.id, if job.reviewing { "Luna is reviewing possible junk" } else { "Jev is checking this message" });
@@ -239,12 +245,66 @@ impl Filter {
             self.manual_wait.clear();
         }
     }
+    fn exclusions(&mut self, app: &mut MailApp, ui: &mut egui::Ui) {
+        let count = app.ui.never_scan.addresses().len();
+        egui::CollapsingHeader::new(format!("Never scan ({count})")).id_salt("never-scan-addresses").show(ui, |ui| {
+            ui.weak("Skip mail from or to these addresses in AI tools, category suggestions, date and code detection. This cannot recall earlier requests.");
+            ui.add_enabled_ui(crate::web::writer(),|ui|{
+                let mut add=false;
+                ui.horizontal_wrapped(|ui|{
+                    let response=ui.add(egui::TextEdit::singleline(&mut self.exclusion).hint_text("name@example.org").char_limit(320).desired_width(230.));
+                    add=(response.lost_focus() && ui.input(|i|i.key_pressed(egui::Key::Enter))) || ui.button("Add").clicked();
+                    if let Some(m)=app.session.reading_message()
+                        && !m.from.email.is_empty()
+                        && ui.button("Use sender").clicked(){
+                        self.exclusion=m.from.email.clone();
+                        self.exclusion_note="";
+                    }
+                });
+                if add {
+                    match app.ui.never_scan.add(&self.exclusion){
+                        Ok(())=>{
+                            self.exclusion.clear();
+                            self.exclusion_note="Address excluded.";
+                            for job in &self.active {
+                                if app.session.mailbox.message(job.id).is_some_and(|m|app.ui.scan_excluded(m)){
+                                    job.stop.store(true,Ordering::Relaxed);
+                                }
+                            }
+                            ui.ctx().request_repaint();
+                        }
+                        Err(e)=>self.exclusion_note=e,
+                    }
+                }
+                if !self.exclusion_note.is_empty(){ui.weak(self.exclusion_note);}
+                let mut remove=None;
+                egui::ScrollArea::vertical().id_salt("never-scan-list").max_height(108.).show(ui,|ui|{
+                    for address in app.ui.never_scan.addresses(){
+                        ui.horizontal(|ui|{
+                            if ui.small_button("Remove").clicked(){remove=Some(address.to_owned());}
+                            ui.add(egui::Label::new(address).truncate()).on_hover_text(address);
+                        });
+                    }
+                });
+                if let Some(address)=remove {
+                    app.ui.never_scan.remove(&address);
+                    self.exclusion_note="Removed. Future scans can include this address.";
+                    ui.ctx().request_repaint();
+                }
+            });
+        });
+    }
+
     fn begin(&mut self, app: &MailApp, account: Id, id: Id, auto: bool, ctx: &egui::Context) -> Result<()> {
         let mb = &app.session.mailbox;
         let m = mb
             .message(id)
             .filter(|m| m.account == account && Some(m.folder) == mb.folder_of_kind(account, FolderKind::Inbox) && !m.draft && m.uid != 0)
             .ok_or("Select a received Inbox message.")?;
+        if app.ui.scan_excluded(m) {
+            return Err("Skipped an excluded address.".into());
+        }
+        let excluded = app.ui.never_scan.clone();
         let epoch = mb.folder(m.folder).ok_or("Inbox unavailable")?.uid_validity;
         let labels = neural::labels(mb, account);
         let check_spam = app.ui.neural_spam && spam::eligible(mb, account, id);
@@ -298,7 +358,7 @@ impl Filter {
                                 if msg.message_id != identity {
                                     return Err("Message changed. Sync first.".into());
                                 }
-                                if !crate::list_summaries::allowed(&msg) {
+                                if excluded.matches(&msg) || !crate::list_summaries::allowed(&msg) {
                                     return Ok((vec![0.0; labels.len()], Screening::Scored(None)));
                                 }
                                 text(&msg)
@@ -311,6 +371,9 @@ impl Filter {
                 };
                 downloading.store(false, Ordering::Relaxed);
                 ctx.request_repaint();
+                if mailcraft_ui_egui::reading::contains_message_code(&subject, &body) {
+                    return Ok((vec![0.0; labels.len()], Screening::Scored(None)));
+                }
                 let state = json!({"sender":sender,"subject":subject,"excerpt":body});
                 let mut scores = Vec::new();
                 let mut spam_score = None;
@@ -449,7 +512,8 @@ impl Filter {
                 continue;
             }
             let current = mb.message(job.id).is_some_and(|m| {
-                m.account == account
+                !app.ui.scan_excluded(m)
+                    && m.account == account
                     && m.message_id == job.identity
                     && m.uid == job.uid
                     && !m.draft
@@ -494,6 +558,8 @@ impl Filter {
                 }
                 other => other,
             };
+            let cleared = matches!(&answer, Ok((_, Screening::Scored(Some(score)))) if *score < spam::REVIEW_FROM)
+                || matches!(&answer, Ok((_, Screening::Reviewed(spam::Verdict::Legitimate)))) && can_review;
             let result = answer.and_then(|(scores, screening)| {
                 if matches!(screening, Screening::Review(_)) || (job.reviewing && !can_review) {
                     return Ok("Review stopped. Left in Inbox.".to_string());
@@ -535,6 +601,9 @@ impl Filter {
             });
             match result {
                 Ok(summary) => {
+                    if cleared && job.auto {
+                        self.identities.consider(app, &job);
+                    }
                     self.processed.insert(job.id);
                     self.manual_wait.remove(&job.id);
                     if let Some(q) = app.session.mailbox.neural_queue.as_mut()
@@ -579,6 +648,7 @@ impl Filter {
         self.active.iter().filter(|j| j.downloading.load(Ordering::Relaxed)).count() >= 3
     }
     fn drive(&mut self, app: &mut MailApp, account: Id, ctx: &egui::Context) {
+        self.identities.drive(app, account, ctx);
         if !crate::web::writer() {
             if self.running() {
                 self.cancel(true);
@@ -610,7 +680,11 @@ impl Filter {
                 if self.loading_limit() {
                     break;
                 }
-                let Some(id) = ids.get(&uid).copied().filter(|id| !self.processed.contains(id)) else {
+                let Some(id) = ids
+                    .get(&uid)
+                    .copied()
+                    .filter(|id| !self.processed.contains(id) && app.session.mailbox.message(*id).is_some_and(|m| !app.ui.scan_excluded(m)))
+                else {
                     if let Some(q) = app.session.mailbox.neural_queue.as_mut() {
                         q.finish(uid);
                         app.session.mailbox_changed();
@@ -686,7 +760,7 @@ impl Filter {
             }
             if let Some(wizard)=&mut self.wizard {
                 let ready=crate::web::writer() && self.active.is_empty() && self.queue.is_empty() && crate::storage::status()=="Synced";
-                if let Some(n)=wizard.ui(&mut app.session,account,ui,ready){
+                if let Some(n)=wizard.ui(&mut app.session,account,ui,ready,&app.ui.never_scan){
                     self.wizard=None;
                     if n>0 {app.save_rule_changes(ctx); self.notice=if n==1 {"Added a filing rule. Jev will use it on the next run.".into()} else {format!("Added {n} filing rules. Jev will use them on the next run.")};}
                 }
@@ -710,10 +784,11 @@ impl Filter {
                         let _=app.run("ui.dialog",json!({"name":"rules"}));
                     }
                     if ui.button("Suggest categories...").on_hover_text("Find gaps using only messages in memory").clicked(){
-                        self.wizard=Some(crate::category_wizard::Wizard::scan(&app.session,account));
+                        self.wizard=Some(crate::category_wizard::Wizard::scan(&app.session,account,&app.ui.never_scan));
                     }
                 });
             });
+            self.exclusions(app,ui);
             ui.label("A message can have several categories. The first matching rule decides its folder.");
             if labels.is_empty(){
                 ui.group(|ui|{
@@ -756,7 +831,7 @@ impl Filter {
             }
             ui.separator();
             let inbox=app.session.mailbox.folder_of_kind(account,FolderKind::Inbox);
-            let ids:Vec<Id>=app.session.sel.messages.iter().copied().filter(|id|app.session.mailbox.message(*id).is_some_and(|m|Some(m.folder)==inbox&&m.uid!=0&&!m.draft)).collect();
+            let ids:Vec<Id>=app.session.sel.messages.iter().copied().filter(|id|app.session.mailbox.message(*id).is_some_and(|m|!app.ui.scan_excluded(m)&&Some(m.folder)==inbox&&m.uid!=0&&!m.draft)).collect();
             let ready=crate::web::writer()&&!busy&&(!labels.is_empty()||app.ui.neural_spam)&&!app.offline()&&!app.syncing()&&crate::storage::status()=="Synced";
             let mut auto=app.ui.neural_after.is_some();
             if ui.add_enabled(crate::web::writer()&&(!labels.is_empty()||app.ui.neural_spam||auto),egui::Checkbox::new(&mut auto,"Automatically filter incoming mail on every page")).changed(){
@@ -776,6 +851,9 @@ impl Filter {
                 ui.weak(format!("{} new checked this session · {} queued or active · {} sent to Junk",self.background_checked,pending,self.junk));
             }
             if self.waiting>0{ui.label(format!("{} waiting · next retry in {}s",self.waiting,self.retry_in));}
+            ui.add_enabled(crate::web::writer() && auto && app.ui.neural_spam,egui::Checkbox::new(&mut app.ui.identity_scan,"Identity Scanner · first-time business senders"))
+                .on_hover_text("Requires automatic filtering and junk screening. For sensitive requests, Luna High researches the public name and domain on the company website, LinkedIn and public listings. Uses API credits.");
+            if let Some(note) = self.identities.note { ui.small(note); }
             if app.ui.neural_spam && app.ui.neural_luna_review {
                 ui.weak("Jev receives sender, subject and up to 2,400 characters. Borderline messages share the same excerpt with OpenAI through Go. No attachments. Filing stays local.");
             }else{
@@ -795,7 +873,8 @@ impl Filter {
                         self.cancel(false);self.notice="Stopped".into();
                     }
                 }else{
-                    let recent=neural::recent(&app.session.mailbox,account,&self.processed);
+                    let mut recent=neural::recent(&app.session.mailbox,account,&self.processed);
+                    recent.retain(|id|app.session.mailbox.message(*id).is_some_and(|m|!app.ui.scan_excluded(m)));
                     if ui.add_enabled(ready&&!recent.is_empty()&&crate::web::page_number()==0,egui::Button::new(format!("Filter newest {}",recent.len())))
                         .on_hover_text("Run once on the most recent Inbox messages. Read and unread flags stay unchanged.").clicked(){
                         self.enqueue(recent,ctx);
