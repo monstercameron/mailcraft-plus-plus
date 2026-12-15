@@ -49,6 +49,17 @@ func TestReaderDevice(t *testing.T) {
 	if len(id) != 64 || len(token) != 64 {
 		t.Fatal("enrollment")
 	}
+	assertWeek := func(value string) {
+		t.Helper()
+		a := &s.owners
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		grant := a.active[readerDigest(value)]
+		if grant == nil || grant.device == nil || grant.device.accessUntil.Sub(grant.device.resumed) != 7*24*time.Hour || grant.hardStop.Sub(grant.started) != 30*24*time.Hour {
+			t.Fatal("unexpected app token or device expiry")
+		}
+	}
+	assertWeek(token)
 	challenge := func(id string, status int) string {
 		return readerCall(t, s, "challenge", "", `{"id":"`+id+`"}`, status).Header().Get("X-Reader-Challenge")
 	}
@@ -81,6 +92,7 @@ func TestReaderDevice(t *testing.T) {
 	id = w.Header().Get("X-Reader-Device")
 	newer := w.Header().Get("X-Reader-Token")
 	readerCall(t, s, "status", token, "{}", 401)
+	assertWeek(newer)
 	readerCall(t, s, "status", newer, "{}", 204)
 	ownerRequest(t, s, "/store/mailbox", s.cookie(newer), "", "", "", 403)
 	proof := sign(next, id, challenge(id, 204), "")
@@ -91,11 +103,22 @@ func TestReaderDevice(t *testing.T) {
 	current := a.active[readerDigest(last)]
 	same := current.id == old.id && current.hardStop.Equal(old.hardStop)
 	current.device.accessUntil = time.Now().Add(-time.Second)
+	current.hardStop = time.Now().Add(12 * time.Hour)
+	current.until = current.hardStop
 	a.mu.Unlock()
 	if !same {
 		t.Fatal("resume reset expiry or dashboard identity")
 	}
 	readerCall(t, s, "status", last, "{}", 401)
+	w = readerCall(t, s, "resume", "", sign(next, id, challenge(id, 204), ""), 204)
+	last = w.Header().Get("X-Reader-Token")
+	a.mu.Lock()
+	limited := a.active[readerDigest(last)]
+	capped := limited.device.accessUntil.Equal(current.hardStop)
+	a.mu.Unlock()
+	if !capped {
+		t.Fatal("token outlasted device registration")
+	}
 	proof = sign(next, id, challenge(id, 204), "")
 	a.mu.Lock()
 	a.revoke(readerDigest(last))

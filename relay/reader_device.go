@@ -16,6 +16,9 @@ import (
 	"time"
 )
 
+// Only the Android app enrolled with a device key gets a week per token.
+// A signed resume rotates it without extending the original registration.
+const readerAccessLifetime = 7 * 24 * time.Hour
 const readerDeviceLifetime = 30 * 24 * time.Hour
 const readerLabel = "Android reader"
 
@@ -49,7 +52,7 @@ func newReaderDevice(encoded string, now time.Time) *readerDevice {
 		return nil
 	}
 	hash := sha256.Sum256([]byte(encoded))
-	return &readerDevice{id: hex.EncodeToString(hash[:]), key: key, resumed: now, accessUntil: now.Add(sessionIdle)}
+	return &readerDevice{id: hex.EncodeToString(hash[:]), key: key, resumed: now, accessUntil: now.Add(readerAccessLifetime)}
 }
 
 // Called under owners.mu. The active sessions table is capped at maxSessions.
@@ -66,7 +69,7 @@ func readerProof(origin, id, nonce, replacement string) [32]byte {
 	return sha256.Sum256([]byte("MailCraft reader v1\n" + origin + "\n" + id + "\n" + nonce + "\n" + replacement))
 }
 
-// A fresh proof rotates only the short-lived reader credential. Neither a
+// A fresh proof rotates only the reader credential. Neither a
 // stolen reader token nor an alert grant can enroll or replace a device key.
 func (s *relay) resumeReader(w http.ResponseWriter, r *http.Request) {
 	var in struct{ ID, Nonce, Signature, Replacement string }
@@ -124,7 +127,10 @@ func (s *relay) resumeReader(w http.ResponseWriter, r *http.Request) {
 	value := hex.EncodeToString(token[:])
 	next.digest = readerDigest(value)
 	next.resumed = now
-	next.accessUntil = now.Add(sessionIdle)
+	next.accessUntil = now.Add(readerAccessLifetime)
+	if next.accessUntil.After(old.hardStop) {
+		next.accessUntil = old.hardStop
+	}
 	a.revoke(device.digest)
 	ctx, cancel := context.WithCancel(context.Background())
 	entry := &ownerSession{readerOnly: true, device: &next, id: old.id, started: old.started, label: readerLabel,

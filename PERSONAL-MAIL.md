@@ -73,6 +73,8 @@ Choose **Filter newest 20** on the first Inbox page for a single batch, or selec
 
 **Suggest categories** scans loaded mail in the current account, including local folders and the current Inbox page. It uses subjects, cached excerpts and available message text. It makes no storage or model requests of its own. It ranks a built-in English topic list by recurring matches, skips names and aliases already present, and requires at least two matching messages. Expand examples, select useful topics, and edit the names and descriptions in **Review**. **Add rules** creates matching local folders and saved MailCraft category rules that Jev uses on subsequent runs. Original messages stay in place.
 
+Android access tokens issued to enrolled phones last up to seven days. A new signed device proof rotates the token within the original 30-day registration. Locking, revocation, sign-out and a relay restart can end access earlier. A legacy reader login without a phone key still expires after 15 minutes. Notifications use a separate permission.
+
 ## Testing importance rules
 
 Right-click **Important** and select **Test on loaded mail**. This checks one rule in isolation against up to 40 other eligible messages from the same account and sender, spread across the dates currently loaded. It skips the teaching example. The match count measures coverage of this sample, not accuracy. A disagreement means a matching message has a manual decision opposite to the rule. Testing changes nothing and never downloads mail. Editing a reason pauses the countdown. Starting another mark before the timer expires leaves the earlier mark on that message only.
