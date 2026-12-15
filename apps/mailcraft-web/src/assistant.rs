@@ -179,6 +179,9 @@ impl Assistant {
             .find(|a| a.incoming.as_ref().is_some_and(|x| x.host.eq_ignore_ascii_case("imap.gmail.com")))
             .map(|a| a.id);
         if !demo && let Some(id) = gmail {
+            if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("learned-refresh"))).is_some() {
+                self.mirror.force_refresh();
+            }
             self.mirror.tick(app, id, &ctx);
             if self.mirror.take_wakeup() {
                 self.filter.wake_arrivals();

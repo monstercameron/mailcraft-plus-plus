@@ -48,6 +48,7 @@ type readerPage struct {
 }
 type readerAddress struct{ Name, Email string }
 type readerMessage struct {
+	MessageID string
 	mailboxMessage
 	From                              readerAddress
 	To, Cc, Bcc, ReplyTo              []readerAddress
@@ -59,6 +60,7 @@ type readerMessage struct {
 	Categories []string
 }
 type readerMailbox struct {
+	filing   filingBook
 	Accounts []struct {
 		ID    uint64
 		Email string
@@ -112,7 +114,14 @@ func (s *storage) readerDocs(ctx context.Context) (readerMailbox, map[string]boo
 	for _, address := range pref.NeverScan {
 		blocked[strings.ToLower(strings.TrimSpace(address))] = true
 	}
-	return m, blocked, a + "/" + b, nil
+	c, raw, e := s.readDoc(ctx, tx, filingKey)
+	if e != nil {
+		return m, nil, "", e
+	}
+	if len(raw) > 0 && json.Unmarshal(raw, &m.filing) != nil {
+		return m, nil, "", errPage
+	}
+	return m, blocked, a + "/" + b + "/" + c, nil
 }
 func readerHeader(h []byte, uid uint32, folder uint64) *readerMessage {
 	m := &readerMessage{}
@@ -264,6 +273,13 @@ func (s *storage) readerPage(ctx context.Context, q readerQuery, helper string) 
 			saved = msg.mailboxMessage
 		}
 		read := saved.effectiveRead(inbox, src)
+		if choice, ok := m.filing.Choices[uid]; ok && !choice.Done && m.filing.Key == key && m.filing.Epoch == idx.Validity {
+			if !known {
+				msg = readerHeader(src.Header, uid, inbox)
+				known = true
+			}
+			projectChoice(choice, msg, inbox, folders)
+		}
 		folder := inbox
 		if known {
 			folder = msg.Folder

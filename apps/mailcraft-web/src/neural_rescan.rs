@@ -97,15 +97,16 @@ impl Filter {
             return;
         };
         let mb = &app.session.mailbox;
-        let current = mb.message(job.id).is_some_and(|m| {
-            m.account == job.account
-                && m.message_id == job.identity
-                && m.categories == check.categories
-                && m.folder == row.folder
-                && !app.ui.scan_excluded(m)
-                && crate::list_summaries::allowed(m)
-                && mb.imap_key(m).is_some_and(|k| k.uid == job.uid && k.uid_validity == job.epoch && k.remote.eq_ignore_ascii_case("INBOX"))
-        });
+        let current = !self.filing.locked(job.epoch, job.uid)
+            && mb.message(job.id).is_some_and(|m| {
+                m.account == job.account
+                    && m.message_id == job.identity
+                    && m.categories == check.categories
+                    && m.folder == row.folder
+                    && !app.ui.scan_excluded(m)
+                    && crate::list_summaries::allowed(m)
+                    && mb.imap_key(m).is_some_and(|k| k.uid == job.uid && k.uid_validity == job.epoch && k.remote.eq_ignore_ascii_case("INBOX"))
+            });
         if current {
             let result = answer.and_then(|(scores, _, _)| {
                 if scores.is_empty() {
@@ -154,6 +155,10 @@ impl Filter {
             let Some(row) = self.rescan.batch.rows.get_mut(index) else { continue };
             let id = row.id;
             if self.rescan.done.contains(&id) || self.active.iter().any(|j| j.id == id || j.uid == row.uid) || self.queue.contains(&id) {
+                continue;
+            }
+            if self.filing.locked(self.rescan.batch.epoch, row.uid) {
+                self.acknowledge(app, id);
                 continue;
             }
             let mb = &mut app.session.mailbox;

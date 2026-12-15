@@ -156,6 +156,7 @@ func (s *storage) writeIndex(ctx context.Context, out http.ResponseWriter, idx *
 }
 
 type pageView struct {
+	approved    map[uint64]bool
 	page, total int
 	rev, tag    string
 	visible     map[uint64]bool
@@ -513,7 +514,7 @@ func (v *pageView) merge(body []byte) (*pageView, []byte, error) {
 			continue
 		}
 		if edited[id] {
-			if exposed[id] {
+			if exposed[id] || v.approved[id] {
 				continue
 			}
 			return nil, nil, errPage

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -398,7 +399,7 @@ func diffFilingLabels(before, after []filingLabel) *filingDiff {
 	for _, b := range before {
 		rk := fmt.Sprintf("%d/%s", b.Rule, b.Key)
 		if a, ok := afterByRuleKey[rk]; ok {
-			if a.Name != b.Name || a.Folder != b.Folder || a.Hint != b.Hint || a.Include != b.Include || a.Exclude != b.Exclude || reordered[rk] {
+			if a.Name != b.Name || a.Folder != b.Folder || reordered[rk] {
 				d.affectedPrior[b.Key] = b.Name
 				d.affectedTargets[b.Key] = mergeAffectedNames(d.affectedTargets[b.Key], []string{b.Name, a.Name})
 				d.affectedCurrent[a.Key] = a.Name
@@ -419,7 +420,7 @@ func diffFilingLabels(before, after []filingLabel) *filingDiff {
 		}
 		// Same category name moved to a different rule ID in one save.
 		if a, ok := afterByKey[b.Key]; ok {
-			if a.Name != b.Name || a.Folder != b.Folder || a.Hint != b.Hint || a.Include != b.Include || a.Exclude != b.Exclude {
+			if a.Name != b.Name || a.Folder != b.Folder {
 				d.affectedPrior[b.Key] = b.Name
 				d.affectedTargets[b.Key] = mergeAffectedNames(d.affectedTargets[b.Key], []string{b.Name, a.Name})
 				d.affectedCurrent[a.Key] = a.Name
@@ -564,7 +565,11 @@ func updateRescan(before, after *mailboxDoc, q rescanQueue, now int64) rescanQue
 		}
 		b, n := old.filingLabels(account), next.filingLabels(account)
 		full := all && receipt.Account == account
-		if !full && reflect.DeepEqual(b, n) {
+		// Guidance describes future matches. Only structural changes
+		// or an explicit rescan should reconsider earlier filing.
+		if !full && slices.EqualFunc(b, n, func(x, y filingLabel) bool {
+			return x.Key == y.Key && x.Rule == y.Rule && x.Name == y.Name && x.Folder == y.Folder
+		}) {
 			if len(q.Items) > 0 && (!reflect.DeepEqual(old.sharedCats, next.sharedCats) || !reflect.DeepEqual(old.accountCats, next.accountCats)) {
 				q.Due = now + 60_000
 				q.Generation = max(q.Generation+1, uint64(now))

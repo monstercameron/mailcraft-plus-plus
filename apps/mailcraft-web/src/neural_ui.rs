@@ -21,6 +21,8 @@ use std::{
         mpsc,
     },
 };
+#[path = "learned_filing.rs"]
+mod filing;
 #[path = "neural_history.rs"]
 mod history;
 #[path = "identity.rs"]
@@ -50,6 +52,7 @@ struct Scan {
     rx: mpsc::Receiver<Result<mirror::Index>>,
 }
 struct Job {
+    learned: Option<neural::Destination>,
     rescan: Option<rescan::Check>,
     id: Id,
     account: Id,
@@ -67,6 +70,7 @@ struct Job {
 }
 #[derive(Default)]
 pub struct Filter {
+    filing: filing::Filing,
     rescan: rescan::Worker,
     identities: identity::Scanner,
     history: history::HistoryController,
@@ -167,7 +171,7 @@ impl CategoryEditor {
             ui.strong(title);
             ui.add(egui::TextEdit::multiline(field).desired_width(f32::INFINITY).desired_rows(2).char_limit(240).hint_text(example));
         }
-        ui.weak("Use general examples without private information. Editing a rule schedules a Jev recheck of its mail after one minute. Further changes restart the timer.");
+        ui.weak("Use general examples without private information. Updated guidance applies on the next run. Use Find missed mail to preview Inbox matches.");
         if !self.error.is_empty() {
             ui.label(&self.error);
         }
@@ -349,6 +353,8 @@ impl Filter {
             (mb.folder(m.folder).ok_or("Inbox unavailable")?.uid_validity, m.uid)
         };
         let labels = neural::labels(mb, account);
+        let learned = if rechecking { None } else { self.filing.route(m, epoch) };
+        let planned = learned.as_ref().map(|target| target.scores(&labels));
         let check_spam = !rechecking && app.ui.neural_spam && spam::eligible(mb, account, id);
         let second_pass = app.ui.neural_luna_review && check_spam;
         if labels.is_empty() && !app.ui.neural_spam {
@@ -372,6 +378,7 @@ impl Filter {
         let stop = Arc::new(AtomicBool::new(false));
         let downloading = Arc::new(AtomicBool::new(m.unfetched));
         self.active.push(Job {
+            learned,
             rescan,
             reviewing: false,
             waiting: None,
@@ -431,9 +438,10 @@ impl Filter {
                     "subject":crate::ai_privacy::minimize(&subject),
                     "excerpt":crate::ai_privacy::minimize(&body),
                 });
-                let mut scores = Vec::new();
+                let ask_labels = planned.is_none();
+                let mut scores = planned.unwrap_or_default();
                 let mut spam_score = None;
-                let mut chunks = labels.chunks(15);
+                let mut chunks = if ask_labels { labels.as_slice() } else { &[] }.chunks(15);
                 loop {
                     let batch = chunks.next().unwrap_or_default();
                     let ask_spam = check_spam && spam_score.is_none();
@@ -671,6 +679,9 @@ impl Filter {
                 }
                 if !app.ui.neural_spam || cleared {
                     evidence = words;
+                }
+                if app.session.mailbox.message(job.id).and_then(|m| self.filing.route(m, job.epoch)) != job.learned {
+                    return Err("Filing decision changed".into());
                 }
                 neural::apply(&mut app.session, account, job.id, &job.labels, &scores)
             });
@@ -975,7 +986,13 @@ impl Filter {
                 self.open = true;
             }
         }
-        self.drive(app, account, ctx);
+        let filing = self.filing.tick(app, account, ctx);
+        if self.filing.initialized || !crate::web::writer() {
+            self.drive(app, account, ctx);
+        }
+        if filing {
+            return;
+        }
         if self.running() {
             ctx.request_repaint_after(std::time::Duration::from_millis(300));
         }
@@ -1022,6 +1039,7 @@ impl Filter {
                     }
                 });
             });
+            if ui.button("Learned Filing").on_hover_text("Manage future matches or undo the last batch").clicked(){self.filing.show(ctx,None,String::new());}
             self.exclusions(app,ui);
             ui.label("A message can have several categories. The first matching rule decides its folder.");
             if labels.is_empty(){
@@ -1037,12 +1055,12 @@ impl Filter {
                 });
             } else {
                 egui::ScrollArea::vertical().max_height(268.).id_salt("filter-rules").show(ui,|ui|{
-                    egui::Grid::new("filter-folders").num_columns(5).min_col_width(46.).spacing([14.,6.]).striped(true).show(ui,|ui|{
+                    egui::Grid::new("filter-folders").num_columns(6).min_col_width(46.).spacing([14.,6.]).striped(true).show(ui,|ui|{
                         ui.strong("Category");
                         ui.strong("Total").on_hover_text("Tagged messages in local folders and the loaded Inbox page, including read mail");
                         ui.strong("Unread");
                         ui.strong("Move to");
-                        ui.label("");
+                        ui.label("");ui.label("");
                         ui.end_row();
                         for (l,(total,unread)) in labels.iter().zip(&self.counts){
                             let Rgb(r,g,b)=l.color;
@@ -1057,6 +1075,9 @@ impl Filter {
                             ui.add_sized([135.,20.],egui::Label::new(folder_name).truncate()).on_hover_text(folder_name);
                             if ui.add_enabled(crate::web::writer(),egui::Button::new("Edit")).on_hover_text("Refine this category for Jev").clicked(){
                                 self.editor=Some(CategoryEditor::edit(l));
+                            }
+                            if ui.add_enabled(crate::web::writer()&&app.session.mailbox.folder(l.folder).is_some_and(|f|f.remote.is_empty()),egui::Button::new("Find missed mail")).clicked(){
+                                self.filing.show(ctx,None,l.name.clone());
                             }
                             ui.end_row();
                         }

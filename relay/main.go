@@ -226,6 +226,10 @@ func (s *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(503)
 			return
 		}
+		if key == "filing" {
+			s.filing(w, r, nil)
+			return
+		}
 		slots := s.slots
 		if (key == "mailbox" || key == "preferences") && s.documentSlots != nil {
 			slots = s.documentSlots

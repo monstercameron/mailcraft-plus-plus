@@ -65,6 +65,12 @@ func TestReaderDevice(t *testing.T) {
 	if len(id) != 64 || len(token) != 64 {
 		t.Fatal("enrollment")
 	}
+	// Reading with an enrolled bearer token does not authorize a
+	// correction or grant access to the browser`s mailbox projection.
+	readerCall(t, s, "filing", token, `{"Action":"apply"}`, 403)
+	readerCall(t, s, "filing", token, `{"Action":"undo"}`, 403)
+	readerCall(t, s, "filing", token, `{"Action":"forget"}`, 403)
+	readerCall(t, s, "filing", token, `{"Action":"sync"}`, 403)
 	assertWeek := func(value string) {
 		t.Helper()
 		a := &s.owners

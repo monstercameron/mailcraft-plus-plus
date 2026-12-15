@@ -16,7 +16,7 @@ A supplier changes a quote. On desktop, the summary shows the new price and the 
 
 **[MailCraft++ Mobile](https://github.com/monstercameron/mailcraft-plus-plus-mobile)** is the companion Android repository. Start there for the standalone source, [build instructions](https://github.com/monstercameron/mailcraft-plus-plus-mobile#build-the-app) and [emulator tests with fictional mail](https://github.com/monstercameron/mailcraft-plus-plus-mobile/blob/main/docs/testing.md). **All Mail** on web and Android combines synced Inbox, Archive and privately filed messages in date order. **Unread** reaches across Inbox pages. Pull down from the top of a list on a touchscreen to refresh. On Android, **Private Folders** shows unread and read counts. Open a folder and choose **Unread** to find unread messages across every page, or **All** to return to the full folder. This repository supplies the Go relay, the `/reader/v1` API and the Rust libraries used on the phone.
 
-The native Android reader is a read-only preview for one synced Gmail account. Read important mail, check a deadline, search across filed mail or copy a recent code. HTML mail uses native formatting. Images stay hidden until you approve them once or remember a choice for that email. Stay signed in on this phone, or enable **Lock on exit** to unlock with a supported fingerprint, face or owner sign-in. Enable the bell for battery-conscious background checks and a private new-mail notification that hides message details. These screens were rendered by Jetpack Compose on an ARM64 emulator.
+The native Android reader connects to one synced Gmail account. Long-press an Inbox row to preview and save a private filing decision. Read important mail, check a deadline, search across filed mail or copy a recent code. HTML mail uses native formatting. Images stay hidden until you approve them once or remember a choice for that email. Stay signed in on this phone, or enable **Lock on exit** to unlock with a supported fingerprint, face or owner sign-in. Enable the bell for battery-conscious background checks and a private new-mail notification that hides message details. These screens were rendered by Jetpack Compose on an ARM64 emulator.
 
 | Inbox and deadlines | Summary and original | Search | Verification codes |
 |:---:|:---:|:---:|:---:|
@@ -65,7 +65,7 @@ An airline can send you a booking, a receipt and a weekend sale from the same ad
 
 In a live Jev check with two invented emails, a confirmed booking scored **96%** for Travel. A fare promotion scored **10%**. Those two scores illustrate the rule. Accuracy depends on your mail and guidance.
 
-Jev scores each saved category independently. A paid flight booking can earn both **Travel** and **Receipts**. Every category at 75% or above applies, and the first matching MailCraft rule chooses the folder. Edit a category or delete a filing rule and MailCraft schedules a recheck of the messages it affected. You have a minute to finish editing or recreate a category. Another change resets that timer. The recheck uses the newest rules and preserves unrelated tags.
+Jev scores each saved category independently. A paid flight booking can earn both **Travel** and **Receipts**. Every category at 75% or above applies, and the first matching MailCraft rule chooses the folder. Changing the destination, renaming a category or deleting a filing rule schedules a recheck of affected mail. Refining the description or examples alone leaves earlier decisions alone. You have a minute to finish editing or recreate a category. Another change resets that timer. The recheck uses the newest rules and preserves unrelated tags.
 
 **Suggest categories** looks for recurring topics missing from your rules. It scans only the current page and local folders already in memory, using a built-in English topic list. Review the matching examples, edit the suggestions and save the ones you want. The wizard shows how many messages each suggestion adds and how many overlap.
 
@@ -115,6 +115,16 @@ Open **Home → Smart tools** and choose an on-demand review of bounded loaded i
 - **Reply planning** compares options with different commitments, drafts clarifications, suggests meeting times in local free windows, prepares agendas and writes handoff briefs.
 
 Smart tools send only the bounded message context needed for the selected review through Go to the configured model. MailCraft masks common addresses, links, long number runs and recognizable credential patterns locally before showing the preview. This is best effort, not a guarantee that every personal detail is removed. Attachments are not included.
+
+## Learned Filing
+
+If a newsletter lands in Inbox, open it and choose **File similar**. On Android you can also long-press the row. Choose an existing private category or **Keep in Inbox**. Start with one message, follow a thread by its message IDs, match an exact sender, or narrow that sender to a phrase in the subject.
+
+- Preview the count and sample subjects before you commit. Including other Inbox messages and remembering the match for future arrivals are separate choices.
+- Start from a category with **Neural Mail Filter → Find missed mail** on the web. Pick a suggested sender who appears both in that category and in Inbox, or type an address.
+- Use **Learned Filing** under Neural Mail Filter on the web or Folders on Android to undo the last batch or forget a future match. Forgetting preserves existing assignments.
+
+The relay checks the current Inbox and protects earlier decisions. Each batch covers up to 500 matches. These previews and corrections use no model credits. New matches run when the editing web client processes automatic filtering. Conflicting matches stay in Inbox. Separate spam checks can still run. Android shows approved moves while the web client catches up. Gmail labels and folders stay untouched.
 
 ## Learned Important
 
@@ -176,6 +186,7 @@ Leave provider keys unset to use the client without AI. To enable a feature, set
 | Summaries, rewrites and reply drafts | By default, OpenAI Luna gets the minimized subject and up to 4,800 characters per visible list item in **Summary** mode, or the text submitted through the assistant. Assistant text can be reviewed and redacted first. Set `OPENAI_API_KEY`. |
 | Smart tools | On-demand reviews send bounded context from loaded items or messages you select to the configured model after local masking. The preview shows what will be shared. Outputs cite source messages for review. |
 | Identity Scanner | OpenAI Luna receives a professional display name, business domain, topic and address-comparison flags for eligible first contacts. It does not receive the full email address, message body or subject for this lookup. Set `OPENAI_API_KEY`. |
+| Learned Filing | The relay stores the approved match and message identifiers in an encrypted document. Matching uses headers and local categories. It sends no training examples to Jev. |
 | Learned Important | The configured assistant receives one masked excerpt from the message you marked or unmarked, that choice and any optional reason. It does not receive other messages for this rule. Future messages are checked locally. |
 
 Attachments stay out of model requests. Local masking is best effort and cannot promise that all personal details or secrets are removed. The relay encrypts cached message data with AES-256-GCM before writing to SQLite. A running server can read it, and some metadata remains visible on disk. Protect the host, browser session and backups.

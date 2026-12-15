@@ -55,8 +55,8 @@ func TestRescanDeletedAndGrace(t *testing.T) {
 	d := rescanFixture(t)
 	d.fields["neuralGuidance"] = json.RawMessage(`[{"account":1,"rule":8,"category":"Travel","include":"airlines"}]`)
 	q = updateRescan(c, d, q, 43000)
-	if q.Due != 103000 || q.Total != 211 || len(q.Items) != 211 {
-		t.Fatal("guidance edit must coalesce")
+	if q.Due != 102000 || q.Total != 211 || len(q.Items) != 211 {
+		t.Fatal("guidance alone must leave any existing recheck alone")
 	}
 	if len(q.window()) != rescanWindow {
 		t.Fatal("unbounded batch")

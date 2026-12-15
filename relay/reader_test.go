@@ -68,6 +68,9 @@ func readerSeed(t *testing.T, s *relay) {
 			subject = "Removed from Gmail"
 		}
 		msg := map[string]any{"id": i, "account": 1, "folder": folder, "uid": uid, "from": map[string]string{"name": sender, "email": from}, "subject": subject, "date": date.Unix(), "read": i > 3, "listSummary": summary, "listExcerpt": body, "categories": []string{"Work"}}
+		if i == 4 {
+			msg["categories"] = []string{"Travel"}
+		}
 		messages[i] = msg
 		if i == 6 {
 			continue
@@ -79,10 +82,12 @@ func readerSeed(t *testing.T, s *relay) {
 		}
 	}
 	m := map[string]any{
-		"accounts":          []any{map[string]any{"id": 1, "email": "demo@example.org", "password": "NEVER LEAK ACCOUNT"}},
+		"accounts":          []any{map[string]any{"id": 1, "email": "demo@example.org", "incoming": map[string]string{"host": "imap.gmail.com"}, "password": "NEVER LEAK ACCOUNT"}},
 		"folders":           []any{map[string]any{"id": 3, "account": 1, "name": "Inbox", "kind": "inbox", "uidValidity": 7}, map[string]any{"id": 4, "account": 1, "name": "Travel", "kind": "custom"}, map[string]any{"id": 5, "account": 1, "name": "Trash", "kind": "deleted"}},
 		"pending":           []any{map[string]any{"move": map[string]any{"account": 1, "message": 4, "uid": 4, "from": "INBOX"}}, map[string]any{"delete": map[string]any{"account": 1, "message": 5, "uid": 5, "from": "INBOX"}}},
 		"messages":          messages,
+		"categories":        []any{map[string]any{"name": "Travel"}},
+		"rules":             []any{map[string]any{"account": 1, "id": 8, "enabled": true, "conditions": []any{map[string]any{"type": "category", "value": "Travel"}}, "actions": []any{map[string]any{"type": "moveTo", "value": 4}}}},
 		"learnedImportance": map[string]any{"marks": map[string]any{"1": map[string]bool{"important": true}}},
 		"mailDateReminders": []any{map[string]any{"message": 1, "day": now.Format(time.DateOnly)}},
 	}

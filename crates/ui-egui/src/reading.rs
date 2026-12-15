@@ -667,6 +667,13 @@ fn header(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, place: Place, pictur
             #[cfg(target_arch = "wasm32")]
             let tools = [("previewLines", tl!("Summarize…"), false), ("edit", tl!("Rewrite…"), true)];
             #[cfg(target_arch = "wasm32")]
+            let can_file = m.uid != 0
+                && !m.draft
+                && !app.ui.scan_excluded(m)
+                && Some(m.folder) == app.session.mailbox.folder_of_kind(m.account, mailcraft_model::FolderKind::Inbox);
+            #[cfg(target_arch = "wasm32")]
+            let buttons = buttons + if can_file { crate::widgets::icon_text_width(ui, "File similar") + spacing } else { 0. };
+            #[cfg(target_arch = "wasm32")]
             let buttons = buttons + tools.iter().map(|(_, name, _)| crate::widgets::icon_text_width(ui, name) + spacing).sum::<f32>();
             let show_actions = |ui: &mut Ui| {
                 ui.spacing_mut().item_spacing.x = spacing;
@@ -687,6 +694,14 @@ fn header(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, place: Place, pictur
                         let params = if cfg!(target_arch = "wasm32") && id == "mail.delete" && m.id != 0 { json!({"ids":[m.id]}) } else { json!({}) };
                         let _ = app.run(id, params);
                     }
+                }
+                #[cfg(target_arch = "wasm32")]
+                if can_file
+                    && crate::widgets::icon_text_button(ui, "filter", "File similar", true)
+                        .on_hover_text("Preview a category for this message or similar mail")
+                        .clicked()
+                {
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("file-similar"), m.id));
                 }
                 #[cfg(target_arch = "wasm32")]
                 for (icon, name, rewrite) in tools {

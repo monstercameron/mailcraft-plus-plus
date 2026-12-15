@@ -112,6 +112,18 @@ func (s *relay) reader(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.mu.Unlock()
+	if path == "/reader/v1/filing" {
+		if entry.device == nil {
+			w.WriteHeader(403)
+			return
+		}
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		stop := context.AfterFunc(entry.ctx, cancel)
+		defer stop()
+		s.filing(w, r.WithContext(ctx), entry.device)
+		return
+	}
 	if path == "/reader/v1/refresh" {
 		s.readerRefresh(w, r)
 		return

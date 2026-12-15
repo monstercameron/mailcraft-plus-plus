@@ -7,6 +7,8 @@ import (
 	"time"
 )
 
+const readerVersionSQL = `SELECT coalesce((SELECT rev FROM documents WHERE name='mailbox'),'"empty"')||'/'||coalesce((SELECT rev FROM documents WHERE name='preferences'),'"empty"')||'/'||coalesce((SELECT rev FROM documents WHERE name='learned-filing'),'"empty"')`
+
 func readerSnapshot(rev, key, indexRev string) string {
 	return fingerprint([]byte("reader-v1-importance/" + rev + "/" + key + "/" + indexRev))
 }
@@ -21,7 +23,7 @@ func (s *storage) readerRevision(ctx context.Context) string {
 		return ""
 	}
 	var rev string
-	if s.db.QueryRowContext(ctx, `SELECT coalesce((SELECT rev FROM documents WHERE name='mailbox'),'"empty"')||'/'||coalesce((SELECT rev FROM documents WHERE name='preferences'),'"empty"')`).Scan(&rev) != nil {
+	if s.db.QueryRowContext(ctx, readerVersionSQL).Scan(&rev) != nil {
 		return ""
 	}
 	return readerSnapshot(rev, key, indexRev)

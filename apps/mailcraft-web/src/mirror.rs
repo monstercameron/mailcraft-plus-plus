@@ -53,6 +53,8 @@ pub(crate) async fn request(path: &str, body: Option<Value>, cancel: Arc<AtomicB
         507 if path == "/store/gmail-attachments" => Err("Attachment storage is full. The original message is still available in Gmail."),
         413 if path == "/store/gmail-attachments" => Err("The message exceeds the server limit of 32 MiB. Open it in Gmail."),
         413 => Err(TOO_LARGE),
+        409 if path == "/store/filing" => Err("Mail or rules changed. Reopen Learned Filing and preview again."),
+        422 if path == "/store/filing" => Err("Check the sender or subject, or choose another scope. Threads need message IDs."),
         409 if path.starts_with("/tunnel/") => Err("Settings changed. Finish saving or reopen the latest settings before retrying."),
         409 => Err("Use Sync Inbox to reconnect Gmail and download this message."),
         _ => Err(LOST),

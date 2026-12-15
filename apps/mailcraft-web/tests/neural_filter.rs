@@ -144,3 +144,46 @@ fn renamed_category_retains_its_filing_guidance() {
     assert_eq!(current[0].hint, "Paid travel");
     assert_eq!(current[0].include, "Airfare");
 }
+
+#[test]
+fn learned_filing_is_scoped_reversible_and_conflict_safe() {
+    let mb = Mailbox::with_local_account("Test", "test@example.org");
+    let a = mb.accounts[0].id;
+    let inbox = mb.folder_of_kind(a, FolderKind::Inbox).unwrap();
+    let mut s = Session::new(mb);
+    neural::add(&mut s, a, "Travel", "Flights", "#2F6FD0", None).unwrap();
+    let labels = neural::labels(&s.mailbox, a);
+    let mut m =
+        Message { account: a, folder: inbox, uid: 7, subject: "Flight details".into(), categories: vec!["Other".into()], ..Default::default() };
+    m.from.email = "Team@example.org".into();
+    let mut patterns:Vec<neural::Pattern>=serde_json::from_value(json!([{"ID":"a","Scope":"similar","Sender":"team@example.org","Phrase":"flight","After":7,"Links":null,"Target":{"Name":"Travel","Rule":labels[0].rule,"Folder":labels[0].folder,"Keep":false}}])).unwrap();
+    assert_eq!(patterns[0].id, "a");
+    assert!(patterns[0].description().contains("flight"));
+    assert!(neural::learned(&m, &patterns).is_none());
+    m.uid = 8;
+    let route = neural::learned(&m, &patterns).unwrap();
+    assert_eq!(route.title(), "Travel");
+    assert_eq!(route.scores(&labels), vec![1.]);
+    patterns.push(neural::Pattern {
+        id: "b".into(),
+        scope: "thread".into(),
+        sender: String::new(),
+        links: Some(vec!["<root@test.org>".into()]),
+        phrase: String::new(),
+        after: 6,
+        target: neural::Destination { keep: true, ..Default::default() },
+    });
+    m.in_reply_to = "root@test.org".into();
+    assert!(neural::learned(&m, &patterns).unwrap().keep);
+    m.in_reply_to.clear();
+    m.from.email = "other@example.org".into();
+    assert!(neural::learned(&m, &patterns).is_none());
+    let id = s.mailbox.add_message(m).unwrap();
+    neural::correct(&mut s, a, id, &route, false, false).unwrap();
+    assert_eq!(s.mailbox.message(id).unwrap().folder, labels[0].folder);
+    neural::correct(&mut s, a, id, &route, true, false).unwrap();
+    let m = s.mailbox.message(id).unwrap();
+    assert!(!m.read && m.categories == ["Other"] && m.folder == inbox);
+    s.mailbox.rules[0].actions.push(Action::Delete);
+    assert!(neural::correct(&mut s, a, id, &route, false, false).is_err());
+}

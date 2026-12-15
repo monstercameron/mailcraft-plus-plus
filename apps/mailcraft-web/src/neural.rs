@@ -239,3 +239,87 @@ pub fn refile(s: &mut Session, account: Id, id: Id, choices: &[Label], scores: &
     s.mailbox_changed();
     Ok(())
 }
+
+#[derive(Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Destination {
+    pub name: String,
+    pub folder: Id,
+    pub rule: Id,
+    pub keep: bool,
+}
+impl Destination {
+    pub fn scores(&self, labels: &[Label]) -> Vec<f64> {
+        labels.iter().map(|l| if !self.keep && l.name == self.name && l.folder == self.folder && l.rule == self.rule { 1. } else { 0. }).collect()
+    }
+    pub fn title(&self) -> &str {
+        if self.keep { "Inbox" } else { &self.name }
+    }
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Pattern {
+    #[serde(rename = "ID")]
+    pub id: String,
+    pub scope: String,
+    pub sender: String,
+    pub phrase: String,
+    pub links: Option<Vec<String>>,
+    pub after: u32,
+    pub target: Destination,
+}
+impl Pattern {
+    pub fn description(&self) -> String {
+        match self.scope.as_str() {
+            "thread" => format!("Thread with {}", self.sender),
+            "similar" => format!("{} containing \"{}\"", self.sender, self.phrase),
+            _ => self.sender.clone(),
+        }
+    }
+    fn matches(&self, m: &mailcraft_model::Message) -> bool {
+        if m.uid <= self.after || m.draft {
+            return false;
+        }
+        match self.scope.as_str() {
+            "thread" => self.links.as_ref().is_some_and(|links| {
+                m.references
+                    .iter()
+                    .chain([&m.in_reply_to, &m.message_id])
+                    .any(|v| links.iter().any(|id| id.len() > 3 && id.trim_matches(['<', '>']) == v.trim().trim_matches(['<', '>'])))
+            }),
+            "sender" | "similar" => {
+                m.from.email.trim().to_lowercase() == self.sender
+                    && !self.sender.is_empty()
+                    && (self.scope == "sender" || self.phrase.chars().count() >= 3 && m.subject.to_lowercase().contains(&self.phrase.to_lowercase()))
+            }
+            _ => false,
+        }
+    }
+}
+/// Ambiguous matches always stay in the Inbox, independent of rule order.
+pub fn learned(m: &mailcraft_model::Message, patterns: &[Pattern]) -> Option<Destination> {
+    let mut matches = patterns.iter().filter(|p| p.matches(m));
+    let first = &matches.next()?.target;
+    if matches.any(|p| p.target != *first) { Some(Destination { keep: true, ..Default::default() }) } else { Some(first.clone()) }
+}
+pub fn correct(s: &mut Session, account: Id, id: Id, target: &Destination, undo: bool, had: bool) -> Result<()> {
+    let mb = &s.mailbox;
+    let inbox = mb.folder_of_kind(account, FolderKind::Inbox).ok_or("Inbox unavailable")?;
+    let choices = labels(mb, account);
+    let scores = target.scores(&choices);
+    if !scores.contains(&1.) || !mb.folder(target.folder).is_some_and(|f| f.remote.is_empty()) {
+        return Err("The local rule changed.".into());
+    }
+    if !undo {
+        return apply(s, account, id, &choices, &scores).map(|_| ());
+    }
+    if !mb.message(id).is_some_and(|m| m.account == account && !m.draft && m.folder == target.folder && m.has_category(&target.name)) {
+        return Err("This message was already moved.".into());
+    }
+    s.mailbox.move_message(id, inbox).map_err(|e| e.to_string())?;
+    if !had {
+        s.mailbox.message_mut(id).map_err(|e| e.to_string())?.categories.retain(|n| !mailcraft_model::sync::same_category(n, &target.name));
+    }
+    s.mailbox_changed();
+    Ok(())
+}

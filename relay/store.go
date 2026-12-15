@@ -238,9 +238,18 @@ func (s *storage) serve(w http.ResponseWriter, r *http.Request, key string) {
 	}
 	var saved *pageView
 	if page >= 0 {
+		filing, e := s.filingForEdit(ctx, tx, view)
+		if e != nil {
+			bad(503)
+			return
+		}
 		saved, next, err = view.merge(next)
 		if err != nil {
 			bad(412)
+			return
+		}
+		if err := s.settleFiling(ctx, tx, filing, next); err != nil {
+			bad(503)
 			return
 		}
 		if int64(len(next)) > maxBytes {
