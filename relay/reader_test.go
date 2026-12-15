@@ -165,7 +165,16 @@ func TestReaderIsolation(t *testing.T) {
 			q.Snapshot = strings.Repeat("a", 64)
 			stale, _ := json.Marshal(q)
 			readerCall(t, s, "page", tok, string(stale), 409)
+		case "folders":
+			if len(p.Rows) != 0 || p.Next != 0 || len(p.FolderCounts) != 2 || len(p.Folders) != 2 ||
+				p.Folders[0] != "Inbox" || p.FolderCounts[0] != (readerFolderCount{Unread: 3, Read: 39}) ||
+				p.Folders[1] != "Travel" || p.FolderCounts[1] != (readerFolderCount{Read: 1}) {
+				t.Fatalf("unexpected folders %v counts %+v", p.Folders, p.FolderCounts)
+			}
 		case "folder":
+			if p.FolderCounts != nil {
+				t.Fatal("counts should only travel with the folder list")
+			}
 			if len(p.Rows) != 1 || p.Rows[0].Subject != "Travel receipt" {
 				t.Fatal("filed mail missing")
 			}
@@ -190,6 +199,30 @@ func TestReaderIsolation(t *testing.T) {
 	readerCall(t, s, "logout", tok, "{}", 204)
 	readerCall(t, s, "status", tok, "{}", 401)
 }
+func TestReaderCountsIncludeNewArrivalsAndSkipDrafts(t *testing.T) {
+	s, _ := ownerFixture(t)
+	readerSeed(t, s)
+	key := accountID("demo@example.org")
+	idx := index{Validity: 7, Rows: []entry{
+		{UID: 49, Flags: []imap.Flag{imap.FlagDraft}},
+		{UID: 48, Flags: []imap.Flag{imap.FlagSeen}},
+		{UID: 47}, {UID: 46},
+	}}
+	raw, err := json.Marshal(idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.putMail(key, raw); err != nil {
+		t.Fatal(err)
+	}
+	p, status := s.store.readerPage(t.Context(), readerQuery{View: "folders"}, "")
+	if status != 200 || len(p.FolderCounts) != 2 ||
+		p.FolderCounts[0] != (readerFolderCount{Unread: 2, Read: 1}) ||
+		p.FolderCounts[1] != (readerFolderCount{}) {
+		t.Fatalf("status %d counts %+v", status, p.FolderCounts)
+	}
+}
+
 func TestReaderTrustBoundary(t *testing.T) {
 	s, creds := ownerFixture(t)
 	for _, bad := range []string{"Host", "Origin", "X-Personal-Mail", "Content-Type", "Sec-Fetch-Site"} {

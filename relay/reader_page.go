@@ -9,6 +9,7 @@ import (
 	"errors"
 	"mime"
 	"net/mail"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -36,11 +37,17 @@ type readerRow struct {
 	key        string
 	size       int64
 }
+type readerFolderCount struct {
+	Unread int `json:"unread"`
+	Read   int `json:"read"`
+}
 type readerPage struct {
-	Snapshot string      `json:"snapshot"`
-	Next     int         `json:"next"`
-	Folders  []string    `json:"folders"`
-	Rows     []readerRow `json:"rows"`
+	// Present only for the folder list, in the same order as Folders.
+	FolderCounts []readerFolderCount `json:"folderCounts,omitempty"`
+	Snapshot     string              `json:"snapshot"`
+	Next         int                 `json:"next"`
+	Folders      []string            `json:"folders"`
+	Rows         []readerRow         `json:"rows"`
 }
 type readerAddress struct{ Name, Email string }
 type readerMessage struct {
@@ -200,9 +207,6 @@ func (s *storage) readerPage(ctx context.Context, q readerQuery, helper string) 
 		return p, 409
 	}
 	sort.Strings(p.Folders)
-	if q.View == "folders" {
-		return p, 200
-	}
 	byUID := map[uint32]*readerMessage{}
 	for id, msg := range m.Messages {
 		if msg == nil || msg.ID != id {
@@ -225,6 +229,16 @@ func (s *storage) readerPage(ctx context.Context, q readerQuery, helper string) 
 			}
 		}
 	}
+	// The folder list shares the same visibility checks as message pages,
+	// but needs no headers, body lookups, model scoring or pagination.
+	var counts map[string]*readerFolderCount
+	if q.View == "folders" {
+		p.FolderCounts = make([]readerFolderCount, len(p.Folders))
+		counts = make(map[string]*readerFolderCount, len(p.Folders))
+		for i, name := range p.Folders {
+			counts[name] = &p.FolderCounts[i]
+		}
+	}
 	now := time.Now().UTC()
 	due := map[uint64]string{}
 	for _, r := range m.MailDateReminders {
@@ -243,22 +257,31 @@ func (s *storage) readerPage(ctx context.Context, q readerQuery, helper string) 
 			continue
 		}
 		uid := uint32(src.UID)
+		msg, known := byUID[uid]
+		if known && (msg == nil || msg.Draft || folders[msg.Folder] == "") {
+			continue
+		}
+		if counts != nil {
+			folder, read := inbox, slices.Contains(src.Flags, imap.FlagSeen)
+			if known {
+				folder, read = msg.Folder, msg.Read
+			}
+			count := counts[folders[folder]]
+			if read {
+				count.Read++
+			} else {
+				count.Unread++
+			}
+			continue
+		}
 		k := bodyID(key, idx.Validity, src.UID)
 		id := fingerprint([]byte("reader/" + k))
 		if q.View == "detail" && id != q.ID {
 			continue
 		}
-		msg, known := byUID[uid]
 		if !known {
 			msg = readerHeader(src.Header, uid, inbox)
-			for _, flag := range src.Flags {
-				if flag == imap.FlagSeen {
-					msg.Read = true
-				}
-			}
-		}
-		if msg == nil || msg.Draft || folders[msg.Folder] == "" {
-			continue
+			msg.Read = slices.Contains(src.Flags, imap.FlagSeen)
 		}
 		r := readerRow{ID: id, key: k, size: src.Size, Sender: readerClip(msg.From.Name, 256), Email: readerClip(msg.From.Email, 320), Subject: readerClip(msg.Subject, 1024),
 			Folder: folders[msg.Folder], Date: msg.Received, Read: msg.Read, Important: m.LearnedImportance.Marks[msg.ID].Important, Excluded: readerExcluded(msg, blocked), Categories: []string{}}
@@ -312,6 +335,9 @@ func (s *storage) readerPage(ctx context.Context, q readerQuery, helper string) 
 			batch.add(len(rows), uid, msg.From.Email, msg.Subject, src)
 		}
 		rows = append(rows, r)
+	}
+	if counts != nil {
+		return p, 200
 	}
 	if q.View == "detail" && len(rows) != 1 {
 		return p, 404
