@@ -273,6 +273,16 @@ func (s *storage) readerPage(ctx context.Context, q readerQuery, helper string) 
 			saved = msg.mailboxMessage
 		}
 		read := saved.effectiveRead(inbox, src)
+		var change phoneChange
+		if m.filing.Key == key && m.filing.Epoch == idx.Validity {
+			change = m.filing.Actions[uid]
+			if change.Trash {
+				continue
+			}
+			if change.Read != nil {
+				read = *change.Read
+			}
+		}
 		if choice, ok := m.filing.Choices[uid]; ok && !choice.Done && m.filing.Key == key && m.filing.Epoch == idx.Validity {
 			if !known {
 				msg = readerHeader(src.Header, uid, inbox)
@@ -349,7 +359,10 @@ func (s *storage) readerPage(ctx context.Context, q readerQuery, helper string) 
 		}
 		// For arrivals not yet loaded by the web client, estimate priority
 		// from the subject alone. A saved mark (including false) always wins.
-		if helper != "" && !known && !r.Excluded && !r.Important && len(msg.Subject) <= 1024 {
+		if change.Important != nil {
+			r.Important = *change.Important
+		}
+		if change.Important == nil && helper != "" && !known && !r.Excluded && !r.Important && len(msg.Subject) <= 1024 {
 			batch.add(len(rows), uid, msg.From.Email, msg.Subject, src)
 		}
 		rows = append(rows, r)

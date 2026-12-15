@@ -190,6 +190,24 @@ func (f *syntheticIMAP) serve(c net.Conn) {
 					}
 				}
 				say(tag + " OK UID FETCH completed")
+			case "STORE":
+				if !selectedRW || len(fields) < 6 {
+					say(tag + " BAD invalid store")
+					continue
+				}
+				uid, _ := strconv.Atoi(fields[3])
+				f.mu.Lock()
+				for i := range f.inbox {
+					if int(f.inbox[i].uid) == uid && strings.Contains(line, `\Seen`) {
+						if strings.HasPrefix(fields[4], "+") {
+							f.inbox[i].flags = []string{`\Seen`}
+						} else {
+							f.inbox[i].flags = nil
+						}
+					}
+				}
+				f.mu.Unlock()
+				say(tag + " OK UID STORE completed")
 			case "MOVE":
 				if !selectedRW {
 					say(tag + " NO mailbox is read-only")

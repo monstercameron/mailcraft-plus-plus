@@ -19,6 +19,8 @@ import (
 	"sort"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/emersion/go-imap/v2"
 )
 
 // Learned filing is an encrypted side document, separate from the owner's
@@ -44,6 +46,7 @@ type routeChoice struct {
 	Identity        string
 }
 type filingBook struct {
+	Actions     map[uint32]phoneChange `json:"Actions,omitempty"`
 	Key         string
 	Epoch       uint32
 	Patterns    []routePattern
@@ -68,6 +71,7 @@ type filingResponse struct {
 	Sender, Subject    string
 }
 type filingOp struct {
+	Change  *phoneChange
 	UID     uint32
 	Choice  routeChoice
 	Message json.RawMessage
@@ -343,6 +347,9 @@ func (s *storage) filingRequest(ctx context.Context, in filingInput) (any, int) 
 			return nil, 503
 		}
 		uid := uint32(src.UID)
+		if b.Actions[uid].Trash {
+			continue
+		}
 		known, exists := doc.byUID[uid]
 		if hasDraftFlag(src.Flags) || exists && (known.ID == 0 || known.Draft || known.Account != box.Account) {
 			continue
@@ -500,6 +507,35 @@ func filingChanges(doc *mailboxDoc, idx *index, b filingBook, box inboxFolder, s
 	out.Index.Rows = []entry{}
 	out.Index.Total = len(idx.Rows)
 	size := 0
+	for uid, change := range b.Actions {
+		if len(out.Ops) >= 16 {
+			break
+		}
+		old, exists := doc.byUID[uid]
+		src, live := idx.find(imap.UID(uid))
+		if !live && !change.Trash {
+			continue
+		}
+		op := filingOp{UID: uid, Change: &change}
+		if exists {
+			if old.ID == 0 || old.Draft || old.Account != box.Account || change.Local != 0 && old.ID != change.Local {
+				continue
+			}
+			if old.Folder == box.ID {
+				op.Message = doc.messages[old.ID]
+				if size+len(op.Message) > 8<<20 {
+					continue
+				}
+				size += len(op.Message)
+			}
+		} else {
+			if change.Trash || change.Local != 0 || len(src.Header) == 0 {
+				continue
+			}
+			out.Index.Rows = append(out.Index.Rows, src)
+		}
+		out.Ops = append(out.Ops, op)
+	}
 	for _, src := range idx.Rows {
 		uid := uint32(src.UID)
 		c, ok := b.Choices[uid]
@@ -508,6 +544,9 @@ func filingChanges(doc *mailboxDoc, idx *index, b filingBook, box inboxFolder, s
 		}
 		if !c.Undo || doc.byUID[uid].Folder == c.Target.Folder {
 			out.Locked = append(out.Locked, uid)
+		}
+		if _, updating := b.Actions[uid]; updating {
+			continue
 		}
 		if c.Done || c.Target.Keep || len(out.Ops) >= 16 || !c.Target.valid(labels) {
 			continue
@@ -563,6 +602,11 @@ func (s *storage) filingForEdit(ctx context.Context, tx *sql.Tx, v *pageView) (*
 			return nil, e
 		}
 		v.approved = map[uint64]bool{}
+		for uid, c := range b.Actions {
+			if c.Local != 0 && v.full.byUID[uid].ID == c.Local && v.full.byUID[uid].Folder == f.ID {
+				v.approved[c.Local] = true
+			}
+		}
 		for uid, c := range b.Choices {
 			if !c.Done && c.Local != 0 && v.full.byUID[uid].ID == c.Local && v.full.byUID[uid].Folder == f.ID {
 				v.approved[c.Local] = true
@@ -576,7 +620,7 @@ func (s *storage) settleFiling(ctx context.Context, tx *sql.Tx, b *filingBook, d
 	if b == nil {
 		return nil
 	}
-	pending := false
+	pending := len(b.Actions) > 0
 	for _, c := range b.Choices {
 		if !c.Done {
 			pending = true
@@ -591,6 +635,38 @@ func (s *storage) settleFiling(ctx context.Context, tx *sql.Tx, b *filingBook, d
 		return e
 	}
 	changed := false
+	var importance struct {
+		Marks map[uint64]struct{ Important, Manual bool }
+	}
+	if len(b.Actions) > 0 && len(after.fields["learnedImportance"]) > 0 {
+		if json.Unmarshal(after.fields["learnedImportance"], &importance) != nil {
+			return errPage
+		}
+	}
+	for uid, c := range b.Actions {
+		m := after.byUID[uid]
+		if c.Trash {
+			if m.ID == 0 {
+				delete(b.Actions, uid)
+				changed = true
+			}
+			continue
+		}
+		if m.ID == 0 || c.Local != 0 && c.Local != m.ID {
+			continue
+		}
+		if c.Important != nil {
+			mark := importance.Marks[m.ID]
+			if !mark.Manual || mark.Important != *c.Important {
+				continue
+			}
+		}
+		if c.Read != nil && m.Read != *c.Read {
+			continue
+		}
+		delete(b.Actions, uid)
+		changed = true
+	}
 	for uid, c := range b.Choices {
 		if c.Done {
 			continue

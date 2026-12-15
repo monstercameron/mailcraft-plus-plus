@@ -266,7 +266,8 @@ func TestReaderEmulator(t *testing.T) {
 	}
 	testFactorDB(t, s)
 	readerSeed(t, s)
-	s.gmail.run = &worker{auth: login{Email: "demo@example.org"}, snapshot: &index{Validity: 7, Rows: []entry{{UID: 45}}}}
+	phoneFixture(t, s)
+	s.gmail.run = &worker{ctx: t.Context(), auth: login{Email: "demo@example.org"}, snapshot: &index{Validity: 7, Rows: []entry{{UID: 45}}}}
 	key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if e != nil {
 		t.Fatal(e)

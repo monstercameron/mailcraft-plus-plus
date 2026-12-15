@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/emersion/go-imap/v2"
+	"github.com/emersion/go-imap/v2/imapclient"
 )
 
 // One owner, one connected inbox. Keep this record out of mailbox pages,
@@ -204,7 +205,15 @@ func (s *relay) prepareGmail(out http.ResponseWriter, r *http.Request) {
 		out.WriteHeader(409)
 		return
 	}
-	for _, op := range in.Flags {
+	if err := storeGmailFlags(c, in.Flags); err != nil {
+		out.WriteHeader(503)
+		return
+	}
+	_ = json.NewEncoder(out).Encode(struct{ Validity uint32 }{sel.UIDValidity})
+}
+
+func storeGmailFlags(c *imapclient.Client, flags []gmailFlagChange) error {
+	for _, op := range flags {
 		for _, v := range []struct {
 			flag  imap.Flag
 			value *bool
@@ -217,11 +226,10 @@ func (s *relay) prepareGmail(out http.ResponseWriter, r *http.Request) {
 				action = imap.StoreFlagsDel
 			}
 			changes := &imap.StoreFlags{Op: action, Silent: true, Flags: []imap.Flag{v.flag}}
-			if err = c.Store(imap.UIDSetNum(op.UID), changes, nil).Close(); err != nil {
-				out.WriteHeader(503)
-				return
+			if err := c.Store(imap.UIDSetNum(op.UID), changes, nil).Close(); err != nil {
+				return err
 			}
 		}
 	}
-	_ = json.NewEncoder(out).Encode(struct{ Validity uint32 }{sel.UIDValidity})
+	return nil
 }

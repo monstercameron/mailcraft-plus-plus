@@ -16,7 +16,16 @@ struct Choice {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
+struct DeviceChange {
+    local: Id,
+    important: Option<bool>,
+    read: Option<bool>,
+    trash: bool,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
 struct Op {
+    change: Option<DeviceChange>,
     #[serde(rename = "UID")]
     uid: u32,
     choice: Choice,
@@ -130,7 +139,10 @@ impl Filing {
         }
         let mut changed = false;
         for op in changes.ops {
-            let c = op.choice;
+            let mut c = op.choice;
+            if let Some(update) = &op.change {
+                c.local = update.local;
+            }
             let mb = &mut app.session.mailbox;
             if let Some(m) = op.message
                 && m.account == account
@@ -139,7 +151,7 @@ impl Filing {
                 && m.folder == inbox
                 && m.uid == op.uid
                 && !m.draft
-                && !app.ui.scan_excluded(&m)
+                && (op.change.is_some() || !app.ui.scan_excluded(&m))
             {
                 if mb.message(m.id).is_none() {
                     mb.messages.insert(m.id, Arc::new(m));
@@ -152,6 +164,36 @@ impl Filing {
                 m.id
             };
             let Some(m) = mb.message(id) else { continue };
+            if let Some(update) = op.change {
+                if m.account != account
+                    || m.draft
+                    || !mb.imap_key(m).is_some_and(|k| k.uid == op.uid && k.uid_validity == epoch && k.remote.eq_ignore_ascii_case("INBOX"))
+                {
+                    continue;
+                }
+                if update.trash {
+                    if let Ok(target) = crate::gmail_trash::resolve_message(&app.session, id)
+                        && crate::gmail_trash::stage(&mut app.session, &target)
+                        && crate::gmail_trash::apply_success(&mut app.session, &target)
+                    {
+                        changed = true
+                    }
+                    continue;
+                }
+                if let Some(important) = update.important {
+                    mb.learned_importance.manual(id, important);
+                }
+                if let Some(read) = update.read
+                    && let Ok(msg) = mb.message_mut(id)
+                {
+                    // Keep the previous remote baseline until a fresh Gmail scan
+                    // acknowledges the change. An older scan can still be in flight.
+                    msg.read = read;
+                }
+                app.session.mailbox_changed();
+                changed = true;
+                continue;
+            }
             if m.account != account || m.draft || app.ui.scan_excluded(m) || (!c.identity.is_empty() && m.message_id != c.identity) {
                 continue;
             }

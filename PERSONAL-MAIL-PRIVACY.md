@@ -29,3 +29,7 @@ For access, corrections or deletion, contact the operator of your installation u
 ## Learned Filing
 
 The relay matches headers against the selected sender, thread or phrase. It excludes Never Scan addresses and stores the match and undo information in the encrypted SQLite store. It never creates a Gmail rule or sends mail to a model for this preview. Automatic junk screening remains independent. The web editing tab applies changes through existing local category rules. Android can request private corrections with an enrolled device signature. Notification permissions and a reader token alone cannot authorize a filing change.
+
+## Android message controls
+
+An enrolled device signs each mail change or send request. The relay checks the origin, device key, timestamp and a single-use request identifier. It stores a short-lived digest to prevent repeat submissions. The phone sends the reviewed recipients, subject and plain text to the relay for delivery through Gmail. Google credentials stay on the relay. Importance is a private MailCraft decision. Read flags and confirmed moves to Trash change Gmail. Notification grants cannot perform these actions.

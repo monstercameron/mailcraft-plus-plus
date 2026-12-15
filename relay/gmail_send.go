@@ -783,6 +783,11 @@ func (s *relay) serveGmailSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	g.sendValidated(w, r, raw)
+}
+
+// Both clients use the same account verification and delivery outcome handling.
+func (g *gmailSender) sendValidated(w http.ResponseWriter, r *http.Request, raw []byte) {
 	accessToken, err := g.fetchAccessToken(r.Context())
 	if err != nil {
 		switch {
