@@ -89,17 +89,18 @@ type scanTicket struct {
 	value *index
 }
 type worker struct {
-	events   *cacheEvents
-	ctx      context.Context
-	stop     context.CancelFunc
-	auth     login
-	next     *scanTicket
-	nextBody time.Time
-	finished chan struct{}
-	refresh  chan struct{}
-	mu       sync.RWMutex
-	report   progress
-	snapshot *index
+	events       *cacheEvents
+	ctx          context.Context
+	stop         context.CancelFunc
+	auth         login
+	next         *scanTicket
+	readerScanAt time.Time
+	nextBody     time.Time
+	finished     chan struct{}
+	refresh      chan struct{}
+	mu           sync.RWMutex
+	report       progress
+	snapshot     *index
 }
 
 func (w *worker) update(change func(*progress)) {
@@ -169,13 +170,17 @@ func bodyID(account string, v uint32, id imap.UID) string {
 	return fmt.Sprintf("%s/%d/%d", account, v, id)
 }
 func (s *storage) putMail(id string, data []byte) error {
-	if len(id) == 64 && !strings.Contains(id, "/") {
+	indexWrite := len(id) == 64 && !strings.Contains(id, "/")
+	if indexWrite {
 		s.inbox.mu.Lock()
 		defer s.inbox.mu.Unlock()
 		s.inbox.value = nil
 		s.inbox.sources = nil
 	}
 	_, err := s.db.Exec("INSERT INTO gmail(id,content) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET content=excluded.content", id, s.seal("gmail/"+id, data))
+	if indexWrite && err == nil {
+		s.inbox.account, s.inbox.revision = id, fingerprint(data)
+	}
 	return err
 }
 func (s *storage) getMail(id string) ([]byte, error) {
@@ -588,6 +593,7 @@ func (s *relay) gmailAPI(out http.ResponseWriter, r *http.Request, key string) {
 		UID             imap.UID
 		Page            *int
 		KnownUIDs       []imap.UID
+		Lists           bool
 		After           imap.UID
 		Limit           int
 		Since           int64
@@ -605,7 +611,7 @@ func (s *relay) gmailAPI(out http.ResponseWriter, r *http.Request, key string) {
 	account := accountID(req.Email)
 	switch key {
 	case "gmail-reconcile":
-		s.store.reconcile(r.Context(), out, req.Email, req.Validity, req.KnownUIDs, req.Page)
+		s.store.reconcile(r.Context(), out, req.Email, req.Validity, req.KnownUIDs, req.Page, req.Lists)
 	case "gmail-history-count":
 		s.historyCount(r.Context(), out, w, req.Email, req.Validity, req.Since, req.Until, req.CursorDate, req.CursorUID)
 	case "gmail-history-batch":

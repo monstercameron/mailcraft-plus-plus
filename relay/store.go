@@ -27,6 +27,7 @@ type storage struct {
 	box      cipher.AEAD
 	pageMu   sync.Mutex
 	lastView *pageView
+	readView *pageView
 }
 
 func openStorage(path string, master []byte) (*storage, error) {
@@ -174,17 +175,32 @@ func (s *storage) serve(w http.ResponseWriter, r *http.Request, key string) {
 	}
 	var view *pageView
 	if page >= 0 {
-		view, err = project(base, rev, page)
+		var idx *index
+		if r.Method == "GET" {
+			// The document is immutable here. Release SQLite before looking
+			// up the last complete scan (the connection pool may have size 1).
+			_ = tx.Rollback()
+			if account := mailboxAccount(base); account != "" {
+				idx, _ = s.completeIndex(ctx, account)
+			}
+		}
+		view, err = projectIndex(base, rev, page, idx)
 		if err != nil {
 			bad(422)
 			return
 		}
 		w.Header().Set("X-Inbox-Total", strconv.Itoa(view.total))
-		if r.Method == "PATCH" && s.lastView != nil && s.lastView.page == page && s.lastView.rev == rev && r.Header.Get("If-Match") == s.lastView.tag {
-			// The page may have shifted after a local move, insertion, or deletion.
-			// Only IDs present in the submitted snapshot are eligible to be removed.
-			view.tag = s.lastView.tag
-			view.visible = s.lastView.visible
+		if r.Method == "GET" {
+			// Remember IDs only. An intervening Gmail refresh must never
+			// grant the browser write access to a row it did not receive.
+			s.readView = &pageView{page: page, rev: rev, tag: view.tag, visible: view.visible}
+		} else {
+			for _, baseView := range []*pageView{s.lastView, s.readView} {
+				if baseView != nil && baseView.page == page && baseView.rev == rev && r.Header.Get("If-Match") == baseView.tag {
+					view.tag, view.visible = baseView.tag, baseView.visible
+					break
+				}
+			}
 		}
 		rev = view.tag
 		base = view.body

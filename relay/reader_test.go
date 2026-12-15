@@ -133,7 +133,7 @@ func TestReaderIsolation(t *testing.T) {
 	readerCall(t, s, "page", tok, "{\"view\":\"inbox\",\"write\":true}", 400)
 	readerCall(t, s, "send", tok, "{}", 404)
 	readerCall(t, s, "page", tok, strings.Repeat(" ", 4200)+"{}", 400)
-	for _, v := range []string{"inbox", "unread", "important", "search", "codes", "folder", "folders"} {
+	for _, v := range []string{"inbox", "all", "unread", "important", "search", "codes", "folder", "folders"} {
 		q := readerQuery{View: v}
 		if v == "folder" {
 			q.Folder = "Travel"

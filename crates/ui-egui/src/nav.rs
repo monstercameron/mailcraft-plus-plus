@@ -1002,6 +1002,36 @@ fn gmail_row(app: &mut MailApp, ui: &mut Ui, inbox: Id, depth: usize, category: 
     crate::gmail_move::drop_target(app, ui, &resp, row, category);
 }
 
+/// A view of the same messages, never a destination for a move.
+#[cfg(target_arch = "wasm32")]
+fn all_mail_row(app: &mut MailApp, ui: &mut Ui, inbox: Id, depth: usize) {
+    let t = Tokens::get(ui.ctx());
+    let selected = app.session.all_mail() && app.session.view.folder == inbox;
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+    row_backdrop(ui, &t, highlight(r).shrink2(vec2(0., ROW_HIGHLIGHT_INSET)), selected, &resp);
+    let x = r.min.x + depth.min(MAX_INDENT_DEPTH) as f32 * INDENT + NAME_LEFT;
+    paint_clipped(
+        ui.painter(),
+        pos2(x, r.center().y),
+        (r.max.x - x - COUNT_RIGHT).max(0.),
+        "All Mail",
+        name_font(Count::Nothing, selected),
+        if selected { t.accent_soft_text } else { t.text },
+    );
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::TreeItem, true, selected, "All Mail"));
+    if resp.on_hover_text("Inbox and filed mail, newest first").clicked() {
+        if app.run("folder.select", json!({"id":inbox})).is_ok() {
+            let _ = app.run("view.filter", json!({"value":"all"}));
+            if !selected && app.session.relay_lists().is_some_and(|l| l.page > 0) {
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("inbox-to"), 0_usize));
+            }
+            app.session.view.all_mail = true;
+            app.session.sel.messages.clear();
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
 /// What the window calls every account's folder of `kind` together (#625).
 pub(crate) fn unified_name(kind: FolderKind) -> &'static str {
     match kind {
@@ -1268,7 +1298,8 @@ pub fn folder_pane(app: &mut MailApp, ui: &mut Ui) {
             let gmail_now = mailcraft_engine::gmail::in_view(&app.session);
             // (Every account's folder of a kind, #625: its row under All Accounts, no folder's.)
             let unified = mailcraft_engine::unified::of(&app.session);
-            let current = if (gmail_now.is_some() && !gmail_tabs) || unified.is_some() { 0 } else { app.session.view.folder };
+            let current =
+                if app.session.all_mail() || (gmail_now.is_some() && !gmail_tabs) || unified.is_some() { 0 } else { app.session.view.folder };
             let gmail_current = app.session.view.folder;
             let among_favorites = !folded.contains(&FAVORITES) && favorites.iter().any(|f| f.id == current);
             let in_a_list = lists.iter().any(|(_, _, rows)| rows.iter().any(|(f, _, _)| f.id == current));
@@ -1362,6 +1393,17 @@ pub fn folder_pane(app: &mut MailApp, ui: &mut Ui) {
                     // A Gmail account's Inbox has Gmail's categories under it, folded with it,
                     // unless they are tabs above its list.
                     let gmail = !gmail_tabs && f.kind == FolderKind::Inbox && mailcraft_engine::gmail::listed_under(&mut app.session, f.id);
+                    #[cfg(target_arch = "wasm32")]
+                    if f.kind == FolderKind::Inbox
+                        && app.session.has_relay_lists(f.id)
+                        && app
+                            .session
+                            .mailbox
+                            .account(f.account)
+                            .is_some_and(|a| a.incoming.as_ref().is_some_and(|host| host.host.eq_ignore_ascii_case("imap.gmail.com")))
+                    {
+                        all_mail_row(app, ui, f.id, *depth);
+                    }
                     // A row out of sight takes its place and is not drawn (#991: thousands of
                     // folders), but is still known where it is.
                     let top = ui.cursor().min.y;

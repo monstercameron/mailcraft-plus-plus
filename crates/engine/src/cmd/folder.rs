@@ -395,7 +395,8 @@ fn select(s: &mut Session, v: &Value) -> CmdResult {
     };
     // One account's folder: no longer every account's (#625).
     let unified = s.view.unified.take().is_some();
-    if s.view.folder != id || s.view.module != Module::Mail || s.view.gmail != gmail || unified {
+    let all_mail = std::mem::take(&mut s.view.all_mail);
+    if s.view.folder != id || s.view.module != Module::Mail || s.view.gmail != gmail || unified || all_mail {
         s.view.folder = id;
         s.view.module = Module::Mail;
         s.view.gmail = gmail;

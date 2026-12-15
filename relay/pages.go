@@ -60,6 +60,9 @@ func sortedHeaders(rows []entry) []entry {
 // Match the complete stored account, including off-page and locally filed
 // UIDs. The browser's page is not evidence that a UID is new.
 func (s *storage) knownUIDs(ctx context.Context, email string, epoch uint32) (map[imap.UID]bool, error) {
+	return s.knownSources(ctx, email, epoch, nil)
+}
+func (s *storage) knownSources(ctx context.Context, email string, epoch uint32, doc **mailboxDoc) (map[imap.UID]bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -102,6 +105,9 @@ func (s *storage) knownUIDs(ctx context.Context, email string, epoch uint32) (ma
 		if id == 0 || m.account == id {
 			uids[imap.UID(m.uid)] = true
 		}
+	}
+	if doc != nil {
+		*doc = d
 	}
 	return uids, nil
 }
@@ -158,11 +164,13 @@ type pageView struct {
 	full        *mailboxDoc
 }
 type mailboxDoc struct {
-	fields   map[string]json.RawMessage
-	messages map[uint64]json.RawMessage
-	slots    []slot
-	inbox    map[uint64]inboxFolder
-	next     uint64
+	fields         map[string]json.RawMessage
+	messages       map[uint64]json.RawMessage
+	byUID          map[uint32]mailboxMessage
+	visibleFolders map[uint64]bool
+	slots          []slot
+	inbox          map[uint64]inboxFolder
+	next           uint64
 }
 type inboxFolder struct {
 	ID, Account uint64
@@ -173,6 +181,11 @@ type mailboxMessage struct {
 	ID, Account, Folder uint64
 	Received, Date      int64
 	UID                 uint32
+	Read, Draft         bool
+	Synced              *struct {
+		UID  uint32
+		Read bool
+	}
 }
 type source struct {
 	Message uint64
@@ -191,7 +204,7 @@ var errPage = errors.New("invalid mailbox page")
 // MailCraft stores messages in a map keyed by local ID. Use RawMessage to keep
 // message data, 64-bit IDs and all unrelated or unknown fields intact.
 func parseDoc(raw []byte) (*mailboxDoc, error) {
-	d := &mailboxDoc{inbox: make(map[uint64]inboxFolder)}
+	d := &mailboxDoc{inbox: make(map[uint64]inboxFolder), byUID: make(map[uint32]mailboxMessage), visibleFolders: make(map[uint64]bool)}
 	if len(raw) == 0 {
 		return d, nil
 	}
@@ -205,12 +218,15 @@ func parseDoc(raw []byte) (*mailboxDoc, error) {
 		return nil, errPage
 	}
 	for _, f := range folders {
+		if f.Kind == "inbox" || f.Kind == "custom" || f.Kind == "archive" {
+			d.visibleFolders[f.ID] = true
+		}
 		if strings.EqualFold(f.Kind, "inbox") {
 			d.inbox[f.ID] = f
 		}
 	}
 	used := make(map[slot]bool)
-	times := make(map[uint64]slot)
+	times := make(map[uint64]mailboxMessage)
 	for id, b := range d.messages {
 		var m mailboxMessage
 		if json.Unmarshal(b, &m) != nil || m.ID != id || id == 0 {
@@ -219,7 +235,7 @@ func parseDoc(raw []byte) (*mailboxDoc, error) {
 		if m.Received == 0 {
 			m.Received = m.Date
 		}
-		times[id] = slot{when: m.Received, date: m.Date}
+		times[id] = m
 		if _, ok := d.inbox[m.Folder]; !ok || m.UID == 0 {
 			continue
 		}
@@ -228,6 +244,7 @@ func parseDoc(raw []byte) (*mailboxDoc, error) {
 			return nil, errPage
 		}
 		used[key] = true
+		d.byUID[m.UID] = m
 		d.slots = append(d.slots, slot{m.Received, m.Date, m.Account, id, m.UID})
 	}
 	// Pending moves keep their old UID in the queue, not the moved message.
@@ -246,7 +263,12 @@ func parseDoc(raw []byte) (*mailboxDoc, error) {
 				key := slot{account: src.Account, uid: src.UID}
 				if !used[key] {
 					used[key] = true
-					key.when, key.date = times[src.Message].when, times[src.Message].date
+					msg := times[src.Message]
+					key.when, key.date = msg.Received, msg.Date
+					if op.Delete != nil {
+						msg = mailboxMessage{}
+					}
+					d.byUID[src.UID] = msg
 					d.slots = append(d.slots, key)
 				}
 			}
@@ -369,6 +391,9 @@ func importantPins(doc *mailboxDoc, pins map[uint64]bool) {
 }
 
 func project(base []byte, rev string, page int) (*pageView, error) {
+	return projectIndex(base, rev, page, nil)
+}
+func projectIndex(base []byte, rev string, page int, idx *index) (*pageView, error) {
 	doc, e := parseDoc(base)
 	if e != nil {
 		return nil, e
@@ -393,6 +418,17 @@ func project(base []byte, rev string, page int) (*pageView, error) {
 		}
 	}
 	pins := make(map[uint64]bool)
+	if idx != nil {
+		if window := doc.mailWindow(idx, page); window != nil {
+			for _, ids := range [][]imap.UID{window.All, window.Inbox, window.Unread} {
+				for _, uid := range ids {
+					if id := doc.byUID[uint32(uid)].ID; id != 0 {
+						pins[id] = true
+					}
+				}
+			}
+		}
+	}
 	if watch.Account != 0 && watch.Epoch != 0 {
 		fresh := make([]slot, 0)
 		for _, m := range doc.slots {

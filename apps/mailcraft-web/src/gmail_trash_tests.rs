@@ -235,3 +235,23 @@ fn confirmation_does_not_override_a_later_manual_move() {
     assert_eq!(s.mailbox.message(id).unwrap().folder, archive);
     assert!(s.mailbox.pending.is_empty());
 }
+
+#[test]
+fn relay_all_mail_resolves_pending_moves_without_reordering_or_copying() {
+    use mailcraft_engine::list::{ListWindows, RelayLists};
+    let (mut s, account, inbox, deleted, first, second) = gmail_session();
+    let archive = s.mailbox.folder_of_kind(account, FolderKind::Archive).unwrap();
+    s.mailbox.move_message(second, archive).unwrap();
+    s.view.folder = inbox;
+    let window = ListWindows { all: vec![202, 101], inbox: vec![101], unread: vec![], all_total: 2, inbox_total: 1, unread_total: 0 };
+    assert!(RelayLists::resolve(&s, deleted, 0, &window).is_none());
+    s.set_relay_lists(RelayLists::resolve(&s, inbox, 0, &window).unwrap());
+    s.view.all_mail = true;
+    let rows = s.rows();
+    assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![second, first]);
+    assert!(rows.iter().all(|r| r.members == [r.id] && r.group.is_none()));
+    s.view.all_mail = false;
+    let rows = s.rows();
+    assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![first]);
+    assert_eq!(s.mailbox.message(second).unwrap().folder, archive);
+}

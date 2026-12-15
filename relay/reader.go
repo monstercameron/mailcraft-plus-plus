@@ -29,7 +29,7 @@ func (q readerQuery) valid() bool {
 		return false
 	}
 	switch q.View {
-	case "inbox", "unread", "important", "codes", "folders":
+	case "inbox", "unread", "important", "codes", "folders", "all":
 		return true
 	case "folder":
 		return q.Folder != ""
@@ -107,7 +107,16 @@ func (s *relay) reader(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.mu.Unlock()
+	if path == "/reader/v1/refresh" {
+		s.readerRefresh(w, r)
+		return
+	}
 	if path == "/reader/v1/status" {
+		if s.store != nil {
+			if revision := s.store.readerRevision(r.Context()); revision != "" {
+				w.Header().Set("X-Reader-Snapshot", revision)
+			}
+		}
 		if revision := s.inboxRevision(); revision != "" {
 			w.Header().Set("X-Reader-Inbox", revision)
 		}

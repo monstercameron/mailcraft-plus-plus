@@ -220,6 +220,7 @@ pub(crate) struct Status {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Comparison {
+    lists: Option<mailcraft_engine::list::ListWindows>,
     revision: String,
     validity: u32,
     total: usize,
@@ -251,6 +252,7 @@ pub struct Monitor {
     owner: Option<(u64, Id)>,
     reset: bool,
     comparison_failed: bool,
+    restored_list: bool,
 }
 impl Monitor {
     pub fn take_wakeup(&mut self) -> bool {
@@ -344,11 +346,26 @@ impl Monitor {
             folder.flags.clear();
             folder.removed.clear();
         }
-        if !folder.flags.is_empty() || !folder.removed.is_empty() || !folder.new.is_empty() {
+        if crate::web::writer() && (!folder.flags.is_empty() || !folder.removed.is_empty() || !folder.new.is_empty()) {
             let sync = SyncResult { account, email: req.account.email, folders: vec![folder], ..Default::default() };
             mailcraft_engine::cmd::account::apply_sync(&mut app.session, sync).map_err(|_| INVALID)?;
         }
-        self.seen = (!reply.more).then(|| self.progress.revision.clone());
+        if let Some(window) = reply.lists
+            && let Some(inbox) = app.session.mailbox.folder_of_kind(account, FolderKind::Inbox)
+        {
+            let lists = mailcraft_engine::list::RelayLists::resolve(&app.session, inbox, crate::web::page_number(), &window).ok_or(INVALID)?;
+            app.session.set_relay_lists(lists);
+            if !self.restored_list {
+                self.restored_list = true;
+                if let Some(mode) = crate::web::requested_list() {
+                    let _ = app.execute("folder.select", json!({"id":inbox}));
+                    app.session.view.filter = if mode == "unread" { mailcraft_engine::Filter::Unread } else { mailcraft_engine::Filter::All };
+                    app.session.view.all_mail = mode == "all";
+                    app.session.sel.messages.clear();
+                }
+            }
+        }
+        self.seen = (!reply.more || !crate::web::writer()).then(|| self.progress.revision.clone());
         Ok(())
     }
     pub fn tick(&mut self, app: &mut MailApp, id: Id, ctx: &egui::Context) {
@@ -397,8 +414,7 @@ impl Monitor {
                 return;
             }
             let mb = &app.session.mailbox;
-            if crate::web::writer()
-                && !app.syncing()
+            if !app.syncing()
                 && self.check.is_none()
                 && crate::storage::status() == "Synced"
                 && self.seen.as_ref() != Some(&self.progress.revision)
@@ -415,11 +431,11 @@ impl Monitor {
                 let mut requested: Vec<_> = mb.messages_in(f.id).map(|m| m.uid).filter(|uid| *uid != 0).collect();
                 requested.sort_unstable();
                 requested.dedup();
-                if requested.len() > 1024 {
+                if requested.len() > 1536 {
                     self.comparison_failed = true;
                     return;
                 }
-                let body = json!({"Email":account.email,"Validity":epoch,"Page":crate::web::page_number(),"KnownUIDs":requested});
+                let body = json!({"Email":account.email,"Validity":epoch,"Page":crate::web::page_number(),"KnownUIDs":requested,"Lists":true});
                 let (tx, rx) = mpsc::channel();
                 self.check = Some(Check { owner, epoch, requested, rx });
                 let ctx = ctx.clone();
@@ -433,17 +449,23 @@ impl Monitor {
             }
         }
     }
-    pub fn publish(&self, ctx: &egui::Context, ready: bool) -> String {
+    pub fn publish(&self, ctx: &egui::Context, ready: bool, session: &mailcraft_engine::Session) -> String {
         let page = crate::web::page_number();
-        let pages = self.progress.total.max(crate::storage::total()).div_ceil(200);
+        let (suffix, total) = match session.relay_lists() {
+            Some(l) if session.all_mail() => ("&list=all", l.all_total),
+            Some(l) if session.view.filter == mailcraft_engine::Filter::Unread => ("&list=unread", l.unread_total),
+            Some(l) if session.view.filter == mailcraft_engine::Filter::All => ("", l.inbox_total),
+            _ => ("", self.progress.total.max(crate::storage::total())),
+        };
+        let pages = total.div_ceil(200).max(1);
         let clean = ready && crate::web::clean();
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("inbox-pages"), (page, pages, clean)));
         if let Some(to) = ctx.data_mut(|d| d.remove_temp::<usize>(egui::Id::unique("inbox-to")))
             && clean
-            && to < pages
+            && (to < pages || to == 0)
             && let Some(w) = web_sys::window()
         {
-            let _ = w.location().set_search(&format!("?inbox={to}"));
+            let _ = w.location().set_search(&format!("?inbox={to}{suffix}"));
         }
         if self.reset {
             return "Gmail Inbox renumbered · sync paused".into();

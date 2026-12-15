@@ -13,6 +13,91 @@ use serde::Serialize;
 
 use crate::{Filter, Scope, Session, SortBy};
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ListWindows {
+    pub all: Vec<u32>,
+    pub inbox: Vec<u32>,
+    pub unread: Vec<u32>,
+    pub all_total: usize,
+    pub inbox_total: usize,
+    pub unread_total: usize,
+}
+
+/// The relay sends bounded UID windows in scan order. Resolve them once
+/// against the current opening, including the original UID of filed mail.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RelayLists {
+    opening: u64,
+    pub inbox: Id,
+    pub page: usize,
+    pub all_total: usize,
+    pub unread_total: usize,
+    pub inbox_total: usize,
+    inbox_ids: HashSet<Id>,
+    order: HashMap<Id, usize>,
+    unread: HashSet<Id>,
+}
+
+impl RelayLists {
+    pub fn resolve(s: &Session, inbox: Id, page: usize, windows: &ListWindows) -> Option<Self> {
+        let ListWindows { all, inbox: normal, unread, all_total, inbox_total, unread_total } = windows;
+        let folder = s.mailbox.folder(inbox)?;
+        if folder.kind != FolderKind::Inbox
+            || all.len() > 200
+            || unread.len() > 200
+            || normal.len() > 200
+            || unread_total > inbox_total
+            || inbox_total > all_total
+            || *all_total > 100_000
+        {
+            return None;
+        }
+        let mut by_uid: HashMap<u32, Id> =
+            s.mailbox.messages_in(inbox).filter(|m| m.uid != 0 && !m.draft && m.account == folder.account).map(|m| (m.uid, m.id)).collect();
+        for op in &s.mailbox.pending {
+            if let mailcraft_model::Pending::Move { account, message, from, uid, to, .. } = op
+                && *account == folder.account
+                && *uid != 0
+                && from.eq_ignore_ascii_case("INBOX")
+                && s.mailbox.message(*message).is_some_and(|m| m.account == *account && m.folder == *to && !m.draft)
+            {
+                by_uid.insert(*uid, *message);
+            }
+        }
+        let order = all.iter().enumerate().filter_map(|(i, uid)| by_uid.get(uid).map(|id| (*id, i))).collect();
+        let unread = unread.iter().filter_map(|uid| by_uid.get(uid).copied()).collect();
+        let inbox_ids = normal.iter().filter_map(|uid| by_uid.get(uid).copied()).collect();
+        Some(Self {
+            opening: s.openings(),
+            inbox,
+            page,
+            order,
+            unread,
+            inbox_ids,
+            all_total: *all_total,
+            unread_total: *unread_total,
+            inbox_total: *inbox_total,
+        })
+    }
+}
+
+impl Session {
+    pub fn has_relay_lists(&self, inbox: Id) -> bool {
+        self.relay_lists.as_ref().is_some_and(|l| l.opening == self.openings() && l.inbox == inbox)
+    }
+
+    pub fn relay_lists(&self) -> Option<&RelayLists> {
+        self.relay_lists
+            .as_ref()
+            .filter(|l| l.opening == self.openings() && l.inbox == self.view.folder && self.view.gmail.is_none() && self.view.unified.is_none())
+    }
+
+    pub fn all_mail(&self) -> bool {
+        self.view.all_mail && self.relay_lists().is_some()
+    }
+}
+
 /// One row of the message list.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Row {
@@ -300,7 +385,7 @@ pub fn rows(s: &Session) -> Vec<Row> {
 /// subfolders (#493).
 pub fn in_view(s: &Session) -> impl Fn(&Message) -> bool + '_ {
     let (everywhere, folders) = view_folders(s);
-    move |m: &Message| folders.contains(&m.folder) != everywhere
+    move |m: &Message| folders.contains(&m.folder) != everywhere && (!s.all_mail() || s.relay_lists().is_some_and(|l| l.order.contains_key(&m.id)))
 }
 
 fn important_mailbox(s: &Session) -> bool {
@@ -313,6 +398,17 @@ fn important_mailbox(s: &Session) -> bool {
 fn view_folders(s: &Session) -> (bool, HashSet<Id>) {
     let mb = &s.mailbox;
     let folder = s.view.folder;
+    if s.all_mail() {
+        let account = mb.folder(folder).map(|f| f.account);
+        return (
+            false,
+            mb.folders
+                .iter()
+                .filter(|f| Some(f.account) == account && matches!(f.kind, FolderKind::Inbox | FolderKind::Custom | FolderKind::Archive))
+                .map(|f| f.id)
+                .collect(),
+        );
+    }
     // The Inbox Important tab also finds priority mail already filed into a local category.
     let scope = if important_mailbox(s) {
         Scope::Mailbox
@@ -396,8 +492,13 @@ fn me(s: &Session) -> Vec<&str> {
 /// Whether `m` matches the filter in view (All, Unread, Flagged…); `me` as from [`me`].
 fn filtered(s: &Session, m: &Message, me: &[&str]) -> bool {
     match s.view.filter {
-        Filter::All => true,
-        Filter::Unread => !m.read,
+        Filter::All => s.all_mail() || !s.view.search.trim().is_empty() || s.relay_lists().is_none_or(|l| l.inbox_ids.contains(&m.id)),
+        Filter::Unread => {
+            !m.read
+                && s.relay_lists().is_none_or(|l| {
+                    l.unread.contains(&m.id) || (l.page == 0 && l.inbox_ids.contains(&m.id) && m.synced.is_some_and(|base| base.read))
+                })
+        }
         Filter::Important => s.mailbox.learned_importance.important(m.id),
         Filter::Flagged => m.flag == FlagStatus::Flagged,
         Filter::Attachments => m.has_attachments(),
@@ -473,7 +574,12 @@ pub(crate) fn listing(
     let kept = s.kept();
     let mut kept_only = Vec::new();
     let mut unfetched = 0usize;
-    let looked = looked_at(s, everywhere, &folders);
+    let mut looked = looked_at(s, everywhere, &folders);
+    if s.all_mail()
+        && let Some(lists) = s.relay_lists()
+    {
+        looked.retain(|m| !m.draft && lists.order.contains_key(&m.id));
+    }
     // A Gmail category of the Inbox shows the Inbox's mail Gmail put in it (#911).
     let gmail = crate::gmail::Shown::of(s, looked.iter().copied());
     let offset = |at| s.offset_at(at);
@@ -535,6 +641,13 @@ pub(crate) fn listing(
         .map(|(m, _)| m)
         .collect();
 
+    if s.all_mail()
+        && let Some(lists) = s.relay_lists()
+    {
+        // No date groups, pinned mail, conversation folding or priority promotion.
+        shown.sort_unstable_by_key(|m| lists.order.get(&m.id).copied());
+        return (shown.into_iter().map(|m| Row::of(m, 0)).collect(), kept_only, unfetched, unsearched);
+    }
     let desc = s.view.sort_descending;
     if matches!(s.view.sort, SortBy::Date | SortBy::Importance | SortBy::Categories) {
         sort_by_dates(&mut shown, s.view.sort, desc);

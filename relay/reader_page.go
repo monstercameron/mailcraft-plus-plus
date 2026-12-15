@@ -9,13 +9,10 @@ import (
 	"errors"
 	"mime"
 	"net/mail"
-	"slices"
 	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
-
-	"github.com/emersion/go-imap/v2"
 )
 
 type readerRow struct {
@@ -59,8 +56,7 @@ type readerMessage struct {
 		Text string
 		HTML *string
 	}
-	Categories  []string
-	Draft, Read bool
+	Categories []string
 }
 type readerMailbox struct {
 	Accounts []struct {
@@ -175,7 +171,7 @@ func (s *storage) readerPage(ctx context.Context, q readerQuery, helper string) 
 	if e != nil {
 		return p, 503
 	}
-	p.Snapshot = fingerprint([]byte("reader-v1-importance/" + rev + "/" + key + "/" + idx.revision))
+	p.Snapshot = readerSnapshot(rev, key, idx.revision)
 	if q.Snapshot != "" && q.Snapshot != p.Snapshot {
 		return p, 409
 	}
@@ -261,10 +257,17 @@ func (s *storage) readerPage(ctx context.Context, q readerQuery, helper string) 
 		if known && (msg == nil || msg.Draft || folders[msg.Folder] == "") {
 			continue
 		}
+		// A locally edited flag stays authoritative until Gmail acknowledges it.
+		// For a clean Inbox message the newest committed scan wins, even off-page.
+		var saved mailboxMessage
+		if known {
+			saved = msg.mailboxMessage
+		}
+		read := saved.effectiveRead(inbox, src)
 		if counts != nil {
-			folder, read := inbox, slices.Contains(src.Flags, imap.FlagSeen)
+			folder := inbox
 			if known {
-				folder, read = msg.Folder, msg.Read
+				folder = msg.Folder
 			}
 			count := counts[folders[folder]]
 			if read {
@@ -281,10 +284,9 @@ func (s *storage) readerPage(ctx context.Context, q readerQuery, helper string) 
 		}
 		if !known {
 			msg = readerHeader(src.Header, uid, inbox)
-			msg.Read = slices.Contains(src.Flags, imap.FlagSeen)
 		}
 		r := readerRow{ID: id, key: k, size: src.Size, Sender: readerClip(msg.From.Name, 256), Email: readerClip(msg.From.Email, 320), Subject: readerClip(msg.Subject, 1024),
-			Folder: folders[msg.Folder], Date: msg.Received, Read: msg.Read, Important: m.LearnedImportance.Marks[msg.ID].Important, Excluded: readerExcluded(msg, blocked), Categories: []string{}}
+			Folder: folders[msg.Folder], Date: msg.Received, Read: read, Important: m.LearnedImportance.Marks[msg.ID].Important, Excluded: readerExcluded(msg, blocked), Categories: []string{}}
 		if r.Date <= 0 {
 			r.Date = msg.Date
 		}
@@ -337,6 +339,9 @@ func (s *storage) readerPage(ctx context.Context, q readerQuery, helper string) 
 		rows = append(rows, r)
 	}
 	if counts != nil {
+		if s.readerRevision(ctx) != p.Snapshot {
+			return p, 409
+		}
 		return p, 200
 	}
 	if q.View == "detail" && len(rows) != 1 {
@@ -356,7 +361,7 @@ func (s *storage) readerPage(ctx context.Context, q readerQuery, helper string) 
 	}
 	sort.SliceStable(rows, func(i, j int) bool {
 		a, b := rows[i], rows[j]
-		if q.View != "codes" && q.View != "search" {
+		if q.View != "codes" && q.View != "search" && q.View != "all" {
 			if a.Due != b.Due {
 				return a.Due != "" && (b.Due == "" || a.Due < b.Due)
 			}
@@ -398,9 +403,7 @@ func (s *storage) readerPage(ctx context.Context, q readerQuery, helper string) 
 	if e != nil || latest != idx {
 		return p, 409
 	}
-	var current string
-	e = s.db.QueryRowContext(ctx, `SELECT coalesce((SELECT rev FROM documents WHERE name='mailbox'),'"empty"')||'/'||coalesce((SELECT rev FROM documents WHERE name='preferences'),'"empty"')`).Scan(&current)
-	if e != nil || current != rev {
+	if s.readerRevision(ctx) != p.Snapshot {
 		return p, 409
 	}
 	return p, 200

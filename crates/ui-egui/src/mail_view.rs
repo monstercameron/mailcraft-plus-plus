@@ -434,6 +434,12 @@ fn list_header(app: &mut MailApp, ui: &mut Ui) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), Sense::hover());
     let rows_end = r.max.x - lane_width(app);
 
+    #[cfg(target_arch = "wasm32")]
+    if app.session.all_mail() {
+        ui.painter().text(pos2(r.min.x + 16., r.center().y), Align2::LEFT_CENTER, "All Mail", semibold(16.), t.text);
+        ui.painter().text(pos2(rows_end - 12., r.center().y), Align2::RIGHT_CENTER, "Newest first", regular(12.), t.text_dim);
+        return;
+    }
     // The arrow: up while the list starts where its arrangement naturally starts (the newest,
     // A, the largest), down once it is turned over.
     let (sort, descending) = (app.session.view.sort, app.session.view.sort_descending);
@@ -554,6 +560,10 @@ fn list_header(app: &mut MailApp, ui: &mut Ui) {
         }
         if resp.clicked() && !on {
             let _ = app.run("view.filter", json!({"value": f}));
+            #[cfg(target_arch = "wasm32")]
+            if matches!(f, Filter::All | Filter::Unread) && app.session.relay_lists().is_some_and(|l| l.page > 0) {
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("inbox-to"), 0_usize));
+            }
         }
         x = tab.max.x + tab_gap;
     }
@@ -720,7 +730,9 @@ fn list(app: &mut MailApp, ui: &mut Ui) {
     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
     list_header(app, ui);
     // Gmail's categories, when they are tabs above a Gmail Inbox's list (#911).
-    crate::gmail_tabs::row(app, ui);
+    if !app.session.view.all_mail {
+        crate::gmail_tabs::row(app, ui);
+    }
     list_notices(app, ui);
     // Columns only where all of them fit, as the target falls back to its compact rows; the choice
     // stays on, and they come back when the list is wide enough. Decided here, for this frame's
@@ -733,7 +745,7 @@ fn list(app: &mut MailApp, ui: &mut Ui) {
     }
     #[cfg(target_arch = "wasm32")]
     if let Some((page, pages, ready)) = ui.ctx().data(|d| d.get_temp::<(usize, usize, bool)>(egui::Id::unique("inbox-pages")))
-        && pages > 1
+        && (pages > 1 || page > 0)
         && app.session.mailbox.folder(app.session.view.folder).is_some_and(|f| f.kind == mailcraft_model::FolderKind::Inbox)
     {
         let height = (ui.available_height() - 31.).max(1.);
@@ -798,7 +810,63 @@ fn list_notices(app: &mut MailApp, ui: &mut Ui) {
     }
 }
 
+/// Only a vertical, single-finger drag starting at the top of the list
+/// refreshes. Mouse selection and horizontal row swipes remain independent.
+#[cfg(target_arch = "wasm32")]
+fn pull_refresh(app: &mut MailApp, ui: &Ui, rect: Rect, top: bool) {
+    use egui::TouchPhase;
+    let key = ui.scope_id().with("pull-mail");
+    let mut drag = ui.ctx().data_mut(|d| d.remove_temp::<Option<(egui::TouchId, egui::Pos2, f32)>>(key).flatten());
+    if !top
+        || app.services.relay_login.is_none()
+        || app.offline()
+        || app.syncing()
+        || ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique("gmail-sync-active"))).unwrap_or(false)
+    {
+        return;
+    }
+    let Some(account) = app.session.mailbox.folder(app.session.view.folder).map(|f| f.account) else { return };
+    let events = ui.input(|i| {
+        i.events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::Touch { id, phase, pos, .. } => Some((*id, *phase, *pos)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    });
+    for (id, phase, pos) in events {
+        if phase == TouchPhase::Start {
+            drag = (drag.is_none() && rect.contains(pos) && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())).then_some((id, pos, 0.));
+        } else if let Some((finger, start, distance)) = drag
+            && finger == id
+        {
+            let delta = pos - start;
+            drag = match phase {
+                TouchPhase::Move if delta.y >= -6. && delta.x.abs() <= 12. + delta.y * 0.5 => Some((id, start, delta.y)),
+                TouchPhase::End if distance >= 76. && app.enabled("ui.sync") => {
+                    let _ = app.run("ui.sync", json!({"account":account}));
+                    None
+                }
+                _ => None,
+            };
+        }
+    }
+    if let Some(state) = drag {
+        ui.ctx().data_mut(|d| d.insert_temp(key, Some(state)));
+        if state.2 > 12. {
+            let t = Tokens::get(ui.ctx());
+            let caption = if state.2 >= 76. { "Release to refresh" } else { "Pull to refresh" };
+            let badge = Rect::from_center_size(rect.center_top() + vec2(0., 18. + state.2.min(76.) * 0.25), vec2(152., 30.));
+            ui.painter().rect_filled(badge, 15., t.accent);
+            ui.painter().text(badge.center(), Align2::CENTER_CENTER, caption, semibold(13.), t.on_accent);
+        }
+    }
+}
+
 fn list_body(app: &mut MailApp, ui: &mut Ui, in_columns: bool) {
+    #[cfg(target_arch = "wasm32")]
+    let touch_rect = ui.available_rect_before_wrap();
     let t = Tokens::get(ui.ctx());
     let rows = app.session.rows();
     let one_line = (app.session.prefs.one_line && !summaries(app)) || in_columns;
@@ -821,6 +889,8 @@ fn list_body(app: &mut MailApp, ui: &mut Ui, in_columns: bool) {
         // Painting the placeholder alone takes no space: keep the panel at its chosen size,
         // including while its splitter is dragged in an empty folder or search.
         ui.expand_to_include_rect(r);
+        #[cfg(target_arch = "wasm32")]
+        pull_refresh(app, ui, touch_rect, below == 0.);
         let msg = if searching {
             tl!("Nothing matches the search.")
         } else if app.session.view.filter != Filter::All {
@@ -956,6 +1026,8 @@ fn list_body(app: &mut MailApp, ui: &mut Ui, in_columns: bool) {
         scroll_arrows(app, ui, lane, &out, row_h);
     }
     hover.finish(app, ui, out.state.clamped_offset().y);
+    #[cfg(target_arch = "wasm32")]
+    pull_refresh(app, ui, touch_rect, out.state.clamped_offset().y < 1.);
 }
 
 /// How wide the folder a search result is in may be drawn: the time's column.

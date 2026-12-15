@@ -179,6 +179,13 @@ pub fn writer() -> bool {
 pub fn clean() -> bool {
     !UNSAVED.with(std::cell::Cell::get) && !crate::storage::pending() && crate::storage::status() == "Synced"
 }
+pub fn requested_list() -> Option<&'static str> {
+    query().trim_start_matches('?').split('&').find_map(|s| match s {
+        "list=all" => Some("all"),
+        "list=unread" => Some("unread"),
+        _ => None,
+    })
+}
 pub fn page_number() -> usize {
     query().trim_start_matches('?').split('&').find_map(|s| s.strip_prefix("inbox=")?.parse::<usize>().ok()).unwrap_or(0).min(499)
 }

@@ -203,7 +203,7 @@ impl Assistant {
             } else if app.offline() {
                 "Gmail offline".to_owned()
             } else {
-                let status = self.mirror.publish(&ctx, !app.syncing() && !self.filter.running());
+                let status = self.mirror.publish(&ctx, !app.syncing() && !self.filter.running(), &app.session);
                 if app.syncing() && !self.mirror.active() { "Checking Gmail…".to_owned() } else { status }
             };
             ctx.data_mut(|d| d.insert_temp(egui::Id::unique("gmail-sync-active"), syncing));

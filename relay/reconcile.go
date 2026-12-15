@@ -19,10 +19,11 @@ import (
 // This single-account cache holds at most one decoded copy, immutable once
 // published. It is independent of the browser's editable mailbox revision.
 type lastScan struct {
-	mu      sync.Mutex
-	account string
-	value   *index
-	sources map[string]bool
+	mu       sync.Mutex
+	account  string
+	revision string
+	value    *index
+	sources  map[string]bool
 }
 
 func fingerprint(data []byte) string {
@@ -55,7 +56,7 @@ func (s *storage) completeIndex(ctx context.Context, account string) (*index, er
 		}
 	}
 	idx.revision = fingerprint(data)
-	view.account, view.value, view.sources = account, &idx, nil
+	view.account, view.revision, view.value, view.sources = account, idx.revision, &idx, nil
 	return &idx, nil
 }
 
@@ -143,14 +144,19 @@ type reconciliation struct {
 	Removed     []imap.UID
 	Flags       []flagUpdate
 	Reset, More bool
+	Lists       *mailWindow `json:"Lists,omitempty"`
 }
 
 // POST /store/gmail-reconcile { Email, Validity, KnownUIDs, Page }. The
 // requested page scopes additions only. A missing UID in a page never means
 // removal. Only an explicit KnownUID absent from this full snapshot can be
 // reported removed. The browser runs the native sync merge with local edits.
-func (s *storage) reconcile(ctx context.Context, out http.ResponseWriter, email string, validity uint32, known []imap.UID, page *int) {
-	if len(known) > 1024 || (len(known) > 0 && validity == 0) || page == nil {
+func (s *storage) reconcile(ctx context.Context, out http.ResponseWriter, email string, validity uint32, known []imap.UID, page *int, lists ...bool) {
+	limit := 1024
+	if len(lists) > 0 && lists[0] {
+		limit = 1536
+	}
+	if len(known) > limit || (len(known) > 0 && validity == 0) || page == nil {
 		out.WriteHeader(400)
 		return
 	}
@@ -186,7 +192,8 @@ func (s *storage) reconcile(ctx context.Context, out http.ResponseWriter, email 
 			report.Removed = append(report.Removed, uid)
 		}
 	}
-	existing, err := s.knownUIDs(ctx, email, idx.Validity)
+	var doc *mailboxDoc
+	existing, err := s.knownSources(ctx, email, idx.Validity, &doc)
 	if errors.Is(err, errEpoch) {
 		report.Reset = true
 		report.Flags = []flagUpdate{}
@@ -200,8 +207,24 @@ func (s *storage) reconcile(ctx context.Context, out http.ResponseWriter, email 
 	}
 	start, end := bounds(*page, len(idx.Rows))
 	sorted := sortedHeaders(idx.Rows)
+	additions := sorted[start:end]
+	if len(lists) > 0 && lists[0] && doc != nil {
+		report.Lists = doc.mailWindow(idx, *page)
+		if report.Lists != nil {
+			// Include older unmaterialized headers even if all of the recent
+			// positions were consumed by already-filed mail.
+			additions = append([]entry(nil), additions...)
+			for _, uids := range [][]imap.UID{report.Lists.Unread, report.Lists.Inbox, report.Lists.All} {
+				for _, uid := range uids {
+					if src, ok := idx.find(uid); ok {
+						additions = append(additions, src)
+					}
+				}
+			}
+		}
+	}
 	bytes := 0
-	for _, m := range sorted[start:end] {
+	for _, m := range additions {
 		if visible[m.UID] || existing[m.UID] {
 			continue
 		}
@@ -209,12 +232,13 @@ func (s *storage) reconcile(ctx context.Context, out http.ResponseWriter, email 
 			out.WriteHeader(503)
 			return
 		}
-		if bytes+len(m.Header) > 5<<20 {
+		if len(report.Rows) >= inboxPageSize || bytes+len(m.Header) > 5<<20 {
 			report.More = true
 			break
 		}
 		bytes += len(m.Header)
 		report.Rows = append(report.Rows, m)
+		visible[m.UID] = true
 	}
 	json.NewEncoder(out).Encode(report)
 }

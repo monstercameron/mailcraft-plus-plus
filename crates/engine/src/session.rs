@@ -312,6 +312,9 @@ pub struct ViewState {
     pub module: Module,
     /// The mail folder in view.
     pub folder: Id,
+    /// A transient browser view. Never turn it into a saved folder or a filing target.
+    #[serde(skip)]
+    pub all_mail: bool,
     #[serde(deserialize_with = "sort_or_date")]
     pub sort: SortBy,
     /// Newest (largest, Z) first.
@@ -407,6 +410,7 @@ impl Default for ViewState {
         ViewState {
             module: Module::Mail,
             folder: 0,
+            all_mail: false,
             sort: SortBy::Date,
             sort_descending: true,
             conversations: false,
@@ -1423,6 +1427,7 @@ pub struct Session {
     pub signature_file: Option<Box<dyn Fn(&str) -> Result<Option<mailcraft_model::Signature>, String> + Send + Sync>>,
     pub(crate) signature_file_warning: std::sync::Mutex<Option<String>>,
     pub mailbox: Mailbox,
+    pub(crate) relay_lists: Option<crate::list::RelayLists>,
     pub view: ViewState,
     pub sel: Selection,
     /// Messages whose original (#30) couldn't be read when they were written whole, each once:
@@ -1881,6 +1886,7 @@ impl Session {
             signature_file_warning: Default::default(),
             mailbox,
             view: ViewState::default(),
+            relay_lists: None,
             sel: Selection::default(),
             lost_originals: std::sync::Mutex::default(),
             told_held: std::sync::Mutex::default(),
@@ -2402,6 +2408,13 @@ impl Session {
         self.loads
     }
 
+    pub fn set_relay_lists(&mut self, lists: crate::list::RelayLists) {
+        if self.relay_lists.as_ref() != Some(&lists) {
+            self.relay_lists = Some(lists);
+            self.list_cache = None;
+        }
+    }
+
     /// The rows of the message list for the folder, filter, search and sort in view. A search
     /// that reads bodies brings the bodies it lacks into memory first, newest first, for as long
     /// as [`Session::search_time`] allows; what it didn't get to is counted in
@@ -2818,7 +2831,7 @@ impl Session {
             folded,
             collapsed.finish(),
             // (Not saved with the rest of the view, so not in its text.)
-            self.view.gmail,
+            (self.view.gmail, self.view.all_mail),
             serde_json::to_string(&self.view).unwrap_or_default()
         )
     }
