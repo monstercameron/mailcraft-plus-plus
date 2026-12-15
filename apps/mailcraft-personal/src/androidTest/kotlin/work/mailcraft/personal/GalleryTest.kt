@@ -40,10 +40,10 @@ class GalleryTest {
         val detail=MailRow(budget.id,budget.sender,"elena.park@example.org",budget.subject,budget.preview,
             "Hi Jordan,\n\nThe supplier just sent the updated quote for the lab. The new total is $4,280, down $340 from the previous version. It includes the power supply and the mounting rails.\n\nProcurement closes the next batch tomorrow at 9 AM. Can you confirm the new total before then? I can place the order as soon as I hear from you.\n\nThanks,\nElena",
             "Confirm the revised $4,280 equipment quote before Wednesday at 9 AM. The new quote saves $340.","Projects",budget.date,true,false,budget.due,"",false,listOf("Projects","Finance"))
-        fun render(tag:String,model:ReaderState) {
+        fun render(tag:String,model:ReaderState,mode:Appearance=Appearance.Light) {
             inst.runOnMainSync {
                 check(activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
-                activity.setContent { ReaderViews(model){_,_->} }
+                activity.setContent { ReaderTheme(mode){ ReaderViews(model){_,_->} } }
             }
             val ready = when(tag){
                 "detail" -> androidx.test.uiautomator.By.text("SUMMARY")
@@ -64,8 +64,8 @@ class GalleryTest {
         }
         try {
             render("inbox",ReaderState(rows=rows))
-            render("detail",ReaderState(screen="detail",detail=detail,dark=true))
-            render("codes",ReaderState(screen="codes",rows=rows.filter{it.code.isNotBlank()},dark=true))
+            render("detail",ReaderState(screen="detail",detail=detail),Appearance.Dark)
+            render("codes",ReaderState(screen="codes",rows=rows.filter{it.code.isNotBlank()}),Appearance.Dark)
             render("search",ReaderState(screen="search",query="Harbor",rows=rows.filter{it.sender.startsWith("Harbor")}))
         } finally { inst.runOnMainSync{ activity.finish() } }
     }

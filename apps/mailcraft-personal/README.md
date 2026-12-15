@@ -10,6 +10,10 @@ Sign in with your owner password and, if enrolled, an authenticator or recovery 
 * Refresh reads the latest committed Gmail snapshot. Pages contain up to 30 messages. The phone keeps at most 120 loaded rows. Reopen the view to return to the beginning. A changed snapshot invalidates older pages. Oversized mail may have only a preview.
 * The preview requires one synced Gmail account. It has no sending, deleting, mailbox editing, offline database or AI requests.
 
+## Appearance
+
+Tap the appearance icon on the unlock screen or toolbar, or open **Folders → Appearance**. **System default** follows Android as it changes. **Light** and **Dark** override the phone setting until you choose another option. The choice stays on this device across locks and restarts.
+
 ## Background mail alerts
 
 Unlock the reader, tap the bell, select **Enable alerts** and allow Android notifications. Use the same bell to turn them off. While the reader is open, the first Inbox page follows changes to the synced Gmail index. Switching apps locks the mailbox and stops the foreground timer.

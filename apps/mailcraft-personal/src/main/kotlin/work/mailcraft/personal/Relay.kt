@@ -12,7 +12,7 @@ import org.json.JSONObject
 data class ReaderState(
     val alerts:Boolean=false, val screen:String="inbox", val rows:List<MailRow> = emptyList(), val detail:MailRow?=null,
     val query:String="", val more:Boolean=false, val busy:Boolean=false, val notice:String="",
-    val folders:List<String> = emptyList(), val folder:String="", val dark:Boolean=false
+    val folders:List<String> = emptyList(), val folder:String=""
 )
 class MailRow(
     val id:String, val sender:String, val email:String, val subject:String, val preview:String,

@@ -202,6 +202,7 @@ private enum class LineGlyph {
     Folder,
     Bell,
     Lock,
+    SystemTheme,
     Sun,
     Moon,
     Refresh,
@@ -226,132 +227,138 @@ private data class RailTiming(
     val detailBannerText: String,
 )
 
+private fun Appearance.glyph() = when (this) {
+    Appearance.System -> LineGlyph.SystemTheme
+    Appearance.Light -> LineGlyph.Sun
+    Appearance.Dark -> LineGlyph.Moon
+}
+
+@Composable
+internal fun AppearanceButton(onClick: () -> Unit) {
+    val mode = LocalAppearance.current
+    AccessibleIconAction(
+        glyph = mode.glyph(),
+        contentDescription = mode.description(),
+        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        onClick = onClick,
+    )
+}
+
+private fun paletteFor(dark: Boolean) = if (dark) BlueSlateDark else CoolPaperLight
+
+@Composable
+internal fun ReaderTheme(mode: Appearance, content: @Composable () -> Unit) {
+    val dark = mode.isDark()
+    val palette = paletteFor(dark)
+    val colors = if (dark) darkColorScheme() else lightColorScheme()
+    val scheme = colors.copy(
+        primary = palette.accent,
+        onPrimary = palette.accentOn,
+        primaryContainer = palette.bgActiveTint,
+        onPrimaryContainer = palette.accent,
+        background = palette.bgPaper,
+        onBackground = palette.inkPrimary,
+        surface = palette.bgSurface,
+        onSurface = palette.inkPrimary,
+        surfaceVariant = palette.bgSurfaceSubtle,
+        onSurfaceVariant = palette.inkSecondary,
+        outline = palette.borderRail,
+        outlineVariant = palette.borderHairline,
+    )
+    androidx.compose.runtime.CompositionLocalProvider(LocalAppearance provides mode) {
+        MaterialTheme(colorScheme = scheme, typography = ReaderTypography, content = content)
+    }
+}
+
 @Composable
 fun ReaderViews(
     state: ReaderState,
     action: (String, String) -> Unit,
 ) {
-    val palette = if (state.dark) BlueSlateDark else CoolPaperLight
-    val colorScheme = if (state.dark) {
-        darkColorScheme(
-            primary = palette.accent,
-            onPrimary = palette.accentOn,
-            primaryContainer = palette.bgActiveTint,
-            onPrimaryContainer = palette.accent,
-            background = palette.bgPaper,
-            onBackground = palette.inkPrimary,
-            surface = palette.bgSurface,
-            onSurface = palette.inkPrimary,
-            surfaceVariant = palette.bgSurfaceSubtle,
-            onSurfaceVariant = palette.inkSecondary,
-            outline = palette.borderRail,
-            outlineVariant = palette.borderHairline,
-        )
-    } else {
-        lightColorScheme(
-            primary = palette.accent,
-            onPrimary = palette.accentOn,
-            primaryContainer = palette.bgActiveTint,
-            onPrimaryContainer = palette.accent,
-            background = palette.bgPaper,
-            onBackground = palette.inkPrimary,
-            surface = palette.bgSurface,
-            onSurface = palette.inkPrimary,
-            surfaceVariant = palette.bgSurfaceSubtle,
-            onSurfaceVariant = palette.inkSecondary,
-            outline = palette.borderRail,
-            outlineVariant = palette.borderHairline,
-        )
-    }
+    val palette = paletteFor(LocalAppearance.current.isDark())
+    val nowSeconds = System.currentTimeMillis() / 1000L
+    val today = currentCalendarDay(nowSeconds)
+    val isDetail = state.screen == "detail"
 
-    MaterialTheme(
-        colorScheme = colorScheme,
-        typography = ReaderTypography,
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(palette.bgPaper),
+        contentAlignment = Alignment.TopCenter,
     ) {
-        val nowSeconds = System.currentTimeMillis() / 1000L
-        val today = currentCalendarDay(nowSeconds)
-        val isDetail = state.screen == "detail"
-
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
+                .widthIn(max = 560.dp)
                 .background(palette.bgPaper),
-            contentAlignment = Alignment.TopCenter,
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .widthIn(max = 560.dp)
-                    .background(palette.bgPaper),
-            ) {
-                ReaderTopBar(
-                    state = state,
+            ReaderTopBar(
+                state = state,
+                palette = palette,
+                action = action,
+            )
+
+            if (state.notice.isNotBlank()) {
+                NoticeBanner(
+                    notice = state.notice,
                     palette = palette,
-                    action = action,
                 )
+            }
 
-                if (state.notice.isNotBlank()) {
-                    NoticeBanner(
-                        notice = state.notice,
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            ) {
+                when (state.screen) {
+                    "detail" -> DetailContent(
+                        detail = state.detail,
                         palette = palette,
+                        nowSeconds = nowSeconds,
+                        today = today,
+                        action = action,
                     )
-                }
-
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                ) {
-                    when (state.screen) {
-                        "detail" -> DetailContent(
-                            detail = state.detail,
-                            palette = palette,
-                            nowSeconds = nowSeconds,
-                            today = today,
-                            action = action,
-                        )
-                        "codes" -> CodesContent(
-                            state = state,
-                            palette = palette,
-                            nowSeconds = nowSeconds,
-                            action = action,
-                        )
-                        "search" -> SearchContent(
-                            state = state,
-                            palette = palette,
-                            nowSeconds = nowSeconds,
-                            today = today,
-                            action = action,
-                        )
-                        "folders" -> FoldersContent(
-                            state = state,
-                            palette = palette,
-                            action = action,
-                        )
-                        "folder" -> FolderMessagesContent(
-                            state = state,
-                            palette = palette,
-                            nowSeconds = nowSeconds,
-                            today = today,
-                            action = action,
-                        )
-                        else -> InboxListContent(
-                            state = state,
-                            palette = palette,
-                            nowSeconds = nowSeconds,
-                            today = today,
-                            action = action,
-                        )
-                    }
-                }
-
-                if (!isDetail) {
-                    ReaderBottomNav(
-                        screen = state.screen,
+                    "codes" -> CodesContent(
+                        state = state,
+                        palette = palette,
+                        nowSeconds = nowSeconds,
+                        action = action,
+                    )
+                    "search" -> SearchContent(
+                        state = state,
+                        palette = palette,
+                        nowSeconds = nowSeconds,
+                        today = today,
+                        action = action,
+                    )
+                    "folders" -> FoldersContent(
+                        state = state,
                         palette = palette,
                         action = action,
                     )
+                    "folder" -> FolderMessagesContent(
+                        state = state,
+                        palette = palette,
+                        nowSeconds = nowSeconds,
+                        today = today,
+                        action = action,
+                    )
+                    else -> InboxListContent(
+                        state = state,
+                        palette = palette,
+                        nowSeconds = nowSeconds,
+                        today = today,
+                        action = action,
+                    )
                 }
+            }
+
+            if (!isDetail) {
+                ReaderBottomNav(
+                    screen = state.screen,
+                    palette = palette,
+                    action = action,
+                )
             }
         }
     }
@@ -453,12 +460,7 @@ private fun ReaderTopBar(
                     onClick = { action("lock", "") },
                 )
 
-                AccessibleIconAction(
-                    glyph = if (state.dark) LineGlyph.Sun else LineGlyph.Moon,
-                    contentDescription = if (state.dark) "Switch to light mode" else "Switch to dark mode",
-                    tint = palette.inkSecondary,
-                    onClick = { action("theme", "") },
-                )
+                AppearanceButton { action("theme", "") }
 
                 if (state.screen != "detail") {
                     AccessibleIconAction(
@@ -1711,12 +1713,12 @@ private fun FoldersContent(
 
         item(key = "ctrl_theme") {
             PlainListRow(
-                glyph = if (state.dark) LineGlyph.Moon else LineGlyph.Sun,
+                glyph = LocalAppearance.current.glyph(),
                 glyphTint = palette.inkSecondary,
                 title = "Appearance",
-                subtitle = if (state.dark) "Dark — Deep blue-slate" else "Light — Cool paper",
-                trailingText = if (state.dark) "Dark" else "Light",
-                showChevron = false,
+                subtitle = LocalAppearance.current.label,
+                trailingText = null,
+                showChevron = true,
                 palette = palette,
                 onClick = { action("theme", "") },
             )
@@ -2492,6 +2494,11 @@ private fun GlyphIcon(
                     lineTo(w * 16f / 24f, h * 11f / 24f)
                 }
                 drawPath(shackle, tint, style = s)
+            }
+            LineGlyph.SystemTheme -> {
+                drawCircle(tint, radius = w * .39f, style = s)
+                drawArc(tint, startAngle = 90f, sweepAngle = 180f, useCenter = true,
+                    topLeft = pt(3f, 3f), size = Size(w * .75f, h * .75f))
             }
             LineGlyph.Sun -> {
                 drawCircle(tint, radius = w * 4f / 24f, center = pt(12f, 12f), style = s)

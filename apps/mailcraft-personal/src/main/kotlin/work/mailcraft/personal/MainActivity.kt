@@ -18,6 +18,9 @@ import android.os.SystemClock
 import android.view.WindowManager
 import android.view.View
 import androidx.activity.ComponentActivity
+import android.view.WindowInsetsController
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.Alignment
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.*
@@ -45,6 +48,7 @@ class MainActivity: ComponentActivity() {
     private var pending:Job?=null
     private var expiry=0L
     private var watcher:Job?=null
+    private var appearanceDialog by mutableStateOf(false)
     private var alertDialog by mutableStateOf(false)
     private var changingAlerts by mutableStateOf(false)
     private val permission=registerForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
@@ -90,15 +94,25 @@ class MainActivity: ComponentActivity() {
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE,WindowManager.LayoutParams.FLAG_SECURE)
         window.decorView.importantForAutofill=View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
         window.decorView.importantForContentCapture=View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS
+        val initialMode = Appearance.load(this)
         setContent {
-            if(session.isEmpty()){
-                key(lockedEpoch) { SignIn(ui.busy,ui.notice,::login) }
-            } else {
-                BackHandler { action("back","") }
-                ReaderViews(ui.copy(alerts=MailAlerts.enabled(this)),::action)
-                if(alertDialog){
-                    val enabled=MailAlerts.enabled(this)
-                    MaterialTheme(colorScheme=if(ui.dark) darkColorScheme() else lightColorScheme()){
+            var mode by remember { mutableStateOf(initialMode) }
+            val dark = mode.isDark()
+            // Android can reset the system bars on a configuration change even
+            // when the user pinned the same palette. Reapply both icon styles.
+            LaunchedEffect(dark, LocalConfiguration.current.uiMode) {
+                val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                window.insetsController?.setSystemBarsAppearance(if (dark) 0 else mask, mask)
+            }
+            ReaderTheme(mode) {
+                if (session.isEmpty()) {
+                    key(lockedEpoch) { SignIn(ui.busy, ui.notice, ::login) { appearanceDialog = true } }
+                } else {
+                    BackHandler { action("back", "") }
+                    ReaderViews(ui.copy(alerts = MailAlerts.enabled(this)), ::action)
+                    if (alertDialog) {
+                        val enabled = MailAlerts.enabled(this)
                         AlertDialog(onDismissRequest={alertDialog=false},
                             title={Text("Background mail alerts")},
                             text={Text(if(enabled)"Android checks for new mail about every 15 minutes when online and battery allows. Your inbox stays locked. Alerts hide senders and message text."
@@ -106,6 +120,16 @@ class MainActivity: ComponentActivity() {
                             confirmButton={TextButton(onClick=::toggleAlerts){Text(if(enabled)"Turn off" else "Enable alerts")}},
                             dismissButton={TextButton(onClick={alertDialog=false}){Text("Cancel")}})
                     }
+                }
+                if (appearanceDialog) {
+                    AppearancePicker(
+                        onSelect = {
+                            mode = it
+                            it.save(this)
+                            appearanceDialog = false
+                        },
+                        dismiss = { appearanceDialog = false },
+                    )
                 }
             }
         }
@@ -139,6 +163,7 @@ class MainActivity: ComponentActivity() {
     private fun lock(){
         watcher?.cancel()
         watcher=null
+        appearanceDialog=false
         alertDialog=false
         val old=session
         session=""
@@ -147,7 +172,7 @@ class MainActivity: ComponentActivity() {
         snapshot=""
         next=0
         lockedEpoch++
-        ui=ReaderState(dark=ui.dark)
+        ui=ReaderState()
         if(old.isNotEmpty()) closeSession(old)
     }
     private fun closeSession(token:String) {
@@ -192,7 +217,7 @@ class MainActivity: ComponentActivity() {
         val existing=ui
         ui=when {
             id.isNotEmpty() || more -> existing.copy(busy=true,notice="")
-            else -> ReaderState(screen=screen,query=term,folder=folderName,dark=existing.dark,busy=true)
+            else -> ReaderState(screen=screen,query=term,folder=folderName,busy=true)
         }
         pending=lifecycleScope.launch {
             try {
@@ -204,7 +229,7 @@ class MainActivity: ComponentActivity() {
                 if(id.isNotEmpty()){
                     val detail=page.rows.singleOrNull()?.takeIf{it.id==id}?:throw RelayError(502)
                     previous=existing.screen
-                    ui=existing.copy(screen="detail",detail=detail,busy=false,notice="",dark=ui.dark)
+                    ui=existing.copy(screen="detail",detail=detail,busy=false,notice="")
                 } else {
                     if(screen=="inbox" && !more && MailAlerts.enabled(this@MainActivity)) {
                         lifecycleScope.launch {
@@ -225,7 +250,7 @@ class MainActivity: ComponentActivity() {
                     401,403 -> lock()
                     404,409 -> {
                         snapshot="";next=0
-                        ui=ReaderState(dark=ui.dark,notice="Mailbox changed or unavailable. Refresh to load the latest mail.")
+                        ui=ReaderState(notice="Mailbox changed or unavailable. Refresh to load the latest mail.")
                     }
                     else -> ui=ui.copy(busy=false,notice="Could not read the relay. Please refresh.")
                 }
@@ -238,7 +263,7 @@ class MainActivity: ComponentActivity() {
         when(kind){
             "alerts" -> if(!changingAlerts)alertDialog=true
             "lock" -> lock()
-            "theme" -> ui=ui.copy(dark=!ui.dark)
+            "theme" -> appearanceDialog=true
             "refresh" -> load(ui.screen,ui.query,ui.folder)
             "more" -> if(!ui.busy && ui.more)load(ui.screen,ui.query,ui.folder,more=true)
             "tab" -> load(value)
@@ -269,31 +294,31 @@ class MainActivity: ComponentActivity() {
 }
 
 @Composable
-private fun SignIn(busy:Boolean,notice:String,submit:(String,String)->Unit){
+private fun SignIn(busy:Boolean,notice:String,submit:(String,String)->Unit,appearance:()->Unit){
     var pass by remember {mutableStateOf("")}
     var code by remember {mutableStateOf("")}
     val keyboard=LocalSoftwareKeyboardController.current
-    MaterialTheme {
-        Surface(Modifier.fillMaxSize()) {
-            Column(Modifier.safeDrawingPadding().imePadding().verticalScroll(rememberScrollState()).padding(26.dp),
-                    verticalArrangement=Arrangement.spacedBy(16.dp)){
-                Spacer(Modifier.height(38.dp))
-                Text("MailCraft++",style=MaterialTheme.typography.headlineLarge)
-                Text("Private reader",style=MaterialTheme.typography.titleLarge)
-                Text(BuildConfig.ORIGIN)
-                OutlinedTextField(pass,{pass=it},Modifier.fillMaxWidth(),enabled=!busy,singleLine=true,
-                    label={Text("Owner password")},visualTransformation=PasswordVisualTransformation(),
-                    keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Password))
-                OutlinedTextField(code,{code=it},Modifier.fillMaxWidth(),enabled=!busy,singleLine=true,
-                    label={Text("Authenticator code if enabled")},visualTransformation=PasswordVisualTransformation(),
-                    keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Password))
-                if(notice.isNotEmpty()) Text(notice,color=MaterialTheme.colorScheme.error)
-                Button(onClick={keyboard?.hide();submit(pass,code);pass="";code=""},enabled=!busy&&pass.isNotBlank(),
-                    modifier=Modifier.fillMaxWidth().height(52.dp)){
-                    Text(if(busy)"Signing in…" else "Unlock")
-                }
-                Text("Read-only access. Switching apps locks your mail.",style=MaterialTheme.typography.bodyMedium)
+    Surface(Modifier.fillMaxSize()) {
+        Column(Modifier.safeDrawingPadding().imePadding().verticalScroll(rememberScrollState()).padding(26.dp),
+                verticalArrangement=Arrangement.spacedBy(16.dp)){
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("MailCraft++", Modifier.weight(1f), style = MaterialTheme.typography.headlineLarge)
+                AppearanceButton(appearance)
             }
+            Text("Private reader",style=MaterialTheme.typography.titleLarge)
+            Text(BuildConfig.ORIGIN)
+            OutlinedTextField(pass,{pass=it},Modifier.fillMaxWidth(),enabled=!busy,singleLine=true,
+                label={Text("Owner password")},visualTransformation=PasswordVisualTransformation(),
+                keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Password))
+            OutlinedTextField(code,{code=it},Modifier.fillMaxWidth(),enabled=!busy,singleLine=true,
+                label={Text("Authenticator code if enabled")},visualTransformation=PasswordVisualTransformation(),
+                keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Password))
+            if(notice.isNotEmpty()) Text(notice,color=MaterialTheme.colorScheme.error)
+            Button(onClick={keyboard?.hide();submit(pass,code);pass="";code=""},enabled=!busy&&pass.isNotBlank(),
+                modifier=Modifier.fillMaxWidth().height(52.dp)){
+                Text(if(busy)"Signing in…" else "Unlock")
+            }
+            Text("Read-only access. Switching apps locks your mail.",style=MaterialTheme.typography.bodyMedium)
         }
     }
 }

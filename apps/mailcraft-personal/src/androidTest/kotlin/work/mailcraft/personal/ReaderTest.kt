@@ -21,16 +21,80 @@ class ReaderTest {
     private val fixture="sample-only-reader-fixture"
     private fun show(selector:BySelector):UiObject2 =
         device.wait(Until.findObject(selector),10000L) ?: throw AssertionError("Missing $selector")
-    private fun start() {
-        context.startActivity(Intent(context,MainActivity::class.java).addFlags(
-            Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+    private fun start(): MainActivity {
+        val activity=inst.startActivitySync(Intent(context,MainActivity::class.java).addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)) as MainActivity
+        inst.waitForIdleSync()
         show(By.text("Unlock"))
+        return activity
     }
     private fun signIn() {
         show(By.clazz("android.widget.EditText")).text=fixture
         show(By.text("Unlock").enabled(true)).click()
         show(By.text("MailCraft++"))
         show(By.descContains("Revised vendor quote"))
+    }
+
+    @Test fun appearanceFollowsSystemAndRemembersOverrides(){
+        val originalNight = device.executeShellCommand("cmd uimode night")
+            .substringAfter("Night mode: ").trim()
+        val originalMode = Appearance.load(context)
+        fun night(value:String) {
+            device.executeShellCommand("cmd uimode night $value")
+            inst.waitForIdleSync()
+        }
+        try {
+            night("no")
+            Appearance.System.save(context)
+            start()
+            show(By.desc("Appearance, System default, Light")).click()
+            show(By.text("Currently Light"))
+            show(By.text("Dark")).click()
+            show(By.desc("Appearance, Dark"))
+            assertEquals(Appearance.Dark,Appearance.load(context))
+            val activity=start()
+            fun assertBars(light:Boolean) {
+                inst.waitForIdleSync()
+                var flags=0
+                inst.runOnMainSync { flags=activity.window.insetsController!!.systemBarsAppearance }
+                val mask=android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                assertEquals("System bar contrast",if(light) mask else 0,flags and mask)
+            }
+            show(By.desc("Appearance, Dark"))
+            assertBars(false)
+            signIn()
+            show(By.desc("Appearance, Dark")).click()
+            show(By.text("System default")).click()
+            show(By.desc("Appearance, System default, Light"))
+            assertBars(true)
+            night("yes")
+            show(By.desc("Appearance, System default, Dark"))
+            assertBars(false)
+            show(By.descContains("Revised vendor quote"))
+            show(By.desc("Folders")).click()
+            show(By.text("Appearance")).click()
+            show(By.text("Currently Dark"))
+            show(By.text("Light")).click()
+            show(By.desc("Appearance, Light"))
+            night("no")
+            night("yes")
+            show(By.desc("Appearance, Light"))
+            assertBars(true)
+            show(By.text("Lock")).click()
+            show(By.text("Unlock"))
+            show(By.desc("Appearance, Light"))
+            start()
+            show(By.desc("Appearance, Light")).click()
+            show(By.text("System default")).click()
+            show(By.desc("Appearance, System default, Dark"))
+            night("no")
+            show(By.desc("Appearance, System default, Light"))
+            assertEquals(Appearance.System,Appearance.load(context))
+        } finally {
+            originalMode.save(context)
+            if(originalNight in listOf("no","yes","auto"))night(originalNight)
+        }
     }
 
     @Test fun readPrioritySearchAndLock(){

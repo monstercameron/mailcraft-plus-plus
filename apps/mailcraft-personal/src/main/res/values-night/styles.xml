@@ -1,0 +1,7 @@
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<resources>
+    <style name="ReaderLaunch" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowSplashScreenBackground">#101720</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+</resources>
