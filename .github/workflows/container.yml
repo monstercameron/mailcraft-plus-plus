@@ -1,0 +1,96 @@
+name: Personal Mail container
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify the release number
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          version=$(cat VERSION)
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" == "v$version" ]]
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          elif [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]]; then
+            previous=$(git show "$BASE:VERSION")
+            [[ "$previous" != "$version" ]]
+            [[ "$(printf '%s\n' "$version" "$previous" | sort -V | tail -1)" == "$version" ]]
+          fi
+
+  image:
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build the Linux image and run relay tests
+        run: |
+          set -euo pipefail
+          version=$(cat VERSION)
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$version"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          docker build --pull --platform linux/amd64 \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.version=$version" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$image" .
+      - name: Check the authenticated HTTPS configuration with no mail
+        run: |
+          set -euo pipefail
+          umask 077
+          key=$(mktemp)
+          trap 'docker rm -f test-mail >/dev/null 2>&1 || true; sudo rm -f "$key"' EXIT
+          openssl rand -hex 32 > "$key"
+          sudo chown 65532:65532 "$key"
+          export RELAY_PASSWORD=$(openssl rand -hex 32)
+          docker run -d --name test-mail -p 127.0.0.1:8772:8772 \
+            --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /data:uid=65532,gid=65532,mode=0700 \
+            -v "$key:/mail.key:ro" -e MAIL_KEY_FILE=/mail.key \
+            -e MAIL_ORIGIN=https://mail.example.org -e RELAY_PASSWORD -e MAIL_RECEIVE_ONLY=1 "$IMAGE"
+          check() {
+            curl -sS --retry 8 --retry-connrefused --retry-delay 1 -o /dev/null -w '%{http_code}' \
+              -H 'Host: mail.example.org' "http://127.0.0.1:8772$1"
+          }
+          [[ $(check /health) == 204 ]]
+          [[ $(check /) == 401 ]]
+          [[ $(check /store/mailbox) == 403 ]]
+          [[ $(check /tunnel/events) == 403 ]]
+      - name: Publish the tested release to GitHub Container Registry
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          if docker manifest inspect "$IMAGE" >/dev/null 2>&1; then
+            echo "Refusing to replace an existing release."
+            exit 1
+          fi
+          docker push "$IMAGE"
+          docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE" >> "$GITHUB_STEP_SUMMARY"

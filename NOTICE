@@ -1,0 +1,159 @@
+MailCraft
+Copyright (c) 2026 the MailCraft contributors.
+Licensed under the MIT License or the Apache License, Version 2.0, at your option
+(LICENSE-MIT, LICENSE-APACHE).
+
+MailCraft is a clean-room mail, calendar, contacts and tasks program. It is not affiliated with,
+endorsed by or derived from Microsoft Outlook or any other mail product. Product names mentioned
+in the documentation (to say what a feature corresponds to) are trademarks of their owners.
+
+Portions adapted from WordCraft
+
+MailCraft follows the architecture and conventions of WordCraft
+(https://github.com/storytold/wordcraft), and these parts started from WordCraft's source, which is
+Copyright (c) 2026 ArtCraft Team and the WordCraft contributors and licensed under the MIT License
+or the Apache License, Version 2.0:
+
+- workspace tooling: xtask (layers, assets, wasm, ci, stats, version, ico), rustfmt and clippy
+  settings, the lint set;
+- packaging scripts and metadata for macOS, Windows, Linux and the web (packaging/), and the
+  release workflows (.github/workflows/), which call the shared craft-common-actions;
+- the control channel (apps/mailcraft/src/control_server.rs, crates/control-key) and the MCP
+  server's JSON-RPC framing and bridge (crates/mcp/src/server.rs, backend.rs);
+- desktop plumbing: logging, Windows graphics-backend choice, native file dialogs, macOS Apple
+  events (apps/mailcraft/src/), window geometry (crates/ui-egui/src/window_geometry.rs);
+- the front end's design-token scheme, type rungs and ribbon widget shapes (crates/ui-egui/src/
+  theme.rs, widgets.rs), and the headless screenshot example.
+
+The ArtCraft name, wordmark and logos are trademarks of the ArtCraft Team. They are not open
+source, are not included in this repository and are not covered by the license above.
+
+Third-party material
+
+This product bundles third-party material under its own licenses, listed below. The per-file
+list (author, source, license) is in ATTRIBUTION.md.
+
+- Inter (assets/fonts/Inter-*.ttf) — SIL Open Font License 1.1. See assets/fonts/OFL-Inter.txt.
+- Source Sans 3 (assets/fonts/SourceSans3-Regular.ttf) — SIL Open Font License 1.1. See
+  assets/fonts/OFL-SourceSans3.txt.
+- JetBrains Mono (assets/fonts/JetBrainsMono-Regular.ttf) — SIL Open Font License 1.1. See
+  assets/fonts/OFL-JetBrainsMono.txt.
+- egui's built-in fonts, compiled in from the epaint_default_fonts crate
+  (https://github.com/emilk/egui/tree/main/crates/epaint_default_fonts), whose fonts folder
+  carries each licence text: Ubuntu Light (Ubuntu Font Licence 1.0), Hack (MIT, with the
+  Bitstream Vera Licence for the glyphs from Bitstream Vera Sans Mono), Noto Emoji (SIL Open Font
+  License 1.1; Copyright 2013 Google Inc.) and emoji-icon-font (MIT).
+- No colour emoji face is bundled: the system's own (Segoe UI Emoji on Windows, Noto Color Emoji
+  or another on Linux) is read from its fonts folder when the program starts, as Segoe UI is.
+- All UI icons are drawn in code (crates/ui-egui/src/icons.rs) and the app icon is drawn in code
+  (xtask/src/icon.rs); both are original work, MIT OR Apache-2.0.
+- The sample mailbox (crates/engine/src/sample.rs) is invented text about invented people,
+  MIT OR Apache-2.0.
+
+Rust dependencies (egui, eframe, wgpu, rustls, serde, image, …) are permissively licensed
+(MIT/Apache-2.0/BSD/ISC/Zlib) and fetched through crates.io. Among them, for pictures in mail:
+image-webp (the WebP decoder of the image crate; MIT OR Apache-2.0) and flate2 with miniz_oxide
+(gzip and deflate, for a picture a web server sends packed; MIT OR Apache-2.0, and MIT OR Zlib OR
+Apache-2.0). Both are written in Rust throughout; no picture is decoded by anything else.
+
+For time zones: jiff, jiff-core and jiff-tzdb (the Unlicense OR MIT), which carry the IANA Time
+Zone Database (in the public domain) into every build, the browser's included. The names Windows
+has for time zones beside their IANA names (crates/time/src/zone/windows.rs) restate the "001"
+rows of windowsZones in the Unicode CLDR supplemental data: Copyright (c) Unicode, Inc., under
+the Unicode License v3 (https://www.unicode.org/license.txt). They are identifiers; nothing else
+of Windows is included.
+
+For the one document a server hands over as XML (the Favorites of Outlook, read through Microsoft
+Graph): quick-xml (the MIT License; https://github.com/tafia/quick-xml), with memchr under it (the
+Unlicense OR MIT). Written in Rust throughout; it reads no DTD and expands no entity. In the
+desktop app and the CLI only: the browser build has no server connection and does not include it.
+
+For signing in to Exchange servers with NTLMv2 (written from Microsoft's MS-NLMP): md4, md-5 and
+hmac from the RustCrypto project (each MIT OR Apache-2.0), in Rust throughout.
+
+No Microsoft, Google, Apple, Mozilla or other vendor's icons, images, templates, sounds or artwork
+are included.
+
+US English spelling dictionary
+
+SCOWL en_US Hunspell dictionary, version 2026.02.25, source
+https://github.com/en-wl/wordlist/releases/tag/rel-2026.02.25. The files are shipped unmodified
+in assets/dictionaries/en_US/ and read by MailCraft's own checker (no Hunspell engine).
+
+COPYRIGHT, SOURCES, and CREDITS:
+
+The English dictionaries come directly from SCOWL and is thus under
+the same copyright terms as SCOWL.  The affix file is a heavily
+modified version of the original english.aff file, which was
+released as part of Geoff Kuenning's Ispell and as such is covered by
+his BSD license.
+
+Copyright 2000-2026 by Kevin Atkinson
+
+Permission to use, copy, modify, distribute, and sell any part of SCOWLv2, or
+word lists created from it, is hereby granted without fee, provided that the
+above copyright notice appears in all copies and that both the above
+copyright notice and this notice appear in supporting documentation.  Kevin
+Atkinson makes no representations about the suitability of this database for
+any purpose.  It is provided "as is" without express or implied warranty.
+
+SCOWL is derived from many sources, most of which are in the Public Domain.
+Data from the Corpus of Contemporary American English (COCA) was also used.
+
+All data from COCA comes from 3-gram data that is not freely available;
+however, the usage is within the rights given by the NDA that was signed when
+purchasing the data.  More information on COCA is available at
+https://www.english-corpora.org/coca/.
+
+The primary source of words for SCOWL comes from 12dicts and ENABLE2K.  Both
+are in the Public Domain, but Alan Beale <biljir@pobox.com> deserves special
+credit as he is the author of 12dicts and a major contributor to ENABLE2K.  In
+addition, he gave me an incredible amount of feedback and created a number of
+special lists in order to help improve the overall quality of SCOWL.
+
+The initial information for Australian English comes from Benjamin Titze:
+
+  Copyright 2016 by Benjamin Titze
+
+  Permission to use, copy, modify, distribute and sell this array, the
+  associated software, and its documentation for any purpose is hereby
+  granted without fee, provided that the above copyright notice appears
+  in all copies and that both that copyright notice and this permission
+  notice appear in supporting documentation. Benjamin Titze makes no
+  representations about the suitability of this array for any
+  purpose. It is provided "as is" without express or implied warranty.
+
+Affix file Copyright:
+
+  Copyright 1993, Geoff Kuenning, Granada Hills, CA
+  All rights reserved.
+
+  Redistribution and use in source and binary forms, with or without
+  modification, are permitted provided that the following conditions
+  are met:
+
+  1. Redistributions of source code must retain the above copyright
+     notice, this list of conditions and the following disclaimer.
+  2. Redistributions in binary form must reproduce the above copyright
+     notice, this list of conditions and the following disclaimer in the
+     documentation and/or other materials provided with the distribution.
+  3. All modifications to the source code must be clearly marked as
+     such.  Binary redistributions based on modified source code
+     must be clearly marked as modified versions in the documentation
+     and/or other materials provided with the distribution.
+  (clause 4 removed with permission from Geoff Kuenning)
+  5. The name of Geoff Kuenning may not be used to endorse or promote
+     products derived from this software without specific prior
+     written permission.
+
+  THIS SOFTWARE IS PROVIDED BY GEOFF KUENNING AND CONTRIBUTORS ``AS IS'' AND
+  ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+  IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+  ARE DISCLAIMED.  IN NO EVENT SHALL GEOFF KUENNING OR CONTRIBUTORS BE LIABLE
+  FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+  DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+  OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+  HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+  LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+  OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+  SUCH DAMAGE.

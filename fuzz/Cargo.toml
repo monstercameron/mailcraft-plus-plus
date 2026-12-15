@@ -1,0 +1,347 @@
+# Fuzz targets for the code that reads what arrives from outside: messages, mbox files, HTML,
+# iCalendar, vCard, .pst files, Offline Address Books, TNEF streams (winmail.dat), OpenPGP signatures and keys, post-quantum mailbox keys and Key Locks, S/MIME Digital signatures, mailbox files, character sets, IMAP/SMTP servers, JMAP servers, gpg-agent, language catalogues and SVG pictures. Not part of the
+# main workspace (it needs nightly): `cargo +nightly fuzz run <target>` from the repository root;
+# `cargo fuzz list` names them.
+[package]
+name = "mailcraft-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+mailcraft-assuan = { path = "../crates/assuan" }
+mailcraft-dav = { path = "../crates/dav" }
+# Mailbox files in every form (`mailbox_file`), with the small limits of its tests.
+mailcraft-engine = { path = "../crates/engine", features = ["test-support"] }
+libfuzzer-sys = "0.4"
+serde_json = "1"
+mailcraft-charset = { path = "../crates/charset" }
+mailcraft-i18n = { path = "../crates/i18n" }
+mailcraft-html = { path = "../crates/html" }
+mailcraft-ical = { path = "../crates/ical" }
+mailcraft-jmap = { path = "../crates/jmap" }
+mailcraft-ews = { path = "../crates/ews" }
+mailcraft-link = { path = "../crates/link" }
+mailcraft-mime = { path = "../crates/mime" }
+mailcraft-mime-model = { path = "../crates/mime-model" }
+mailcraft-model = { path = "../crates/model" }
+# The autoconfig document (`autoconfig`): the one reader of its own in the crate with the sockets.
+mailcraft-net = { path = "../crates/net" }
+mailcraft-openpgp = { path = "../crates/openpgp" }
+# Post-quantum mailbox keys (`keylock`), and the random numbers its key check takes (rPGP's generation).
+mailcraft-keylock = { path = "../crates/keylock" }
+rand_core = "0.6"
+mailcraft-proto = { path = "../crates/proto" }
+mailcraft-pst = { path = "../crates/pst" }
+mailcraft-oab = { path = "../crates/oab" }
+mailcraft-smime = { path = "../crates/smime" }
+mailcraft-spell = { path = "../crates/spell" }
+mailcraft-tnef = { path = "../crates/tnef" }
+mailcraft-vcard = { path = "../crates/vcard" }
+mailcraft-zimbra = { path = "../crates/zimbra" }
+# The SVG reader (`svg`) is the reading pane's own file, built here without its window.
+egui = { version = "0.37", default-features = false }
+resvg = { version = "0.45", default-features = false }
+svgtypes = "0.15"
+# What an Encrypted message opens to is overwritten when dropped (`smime_decrypt`).
+zeroize = "1"
+
+# Its own workspace, so the main one's builds, lints and cargo-deny leave it alone.
+[workspace]
+
+[[bin]]
+name = "attext"
+path = "fuzz_targets/attext.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "mime"
+path = "fuzz_targets/mime.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "html"
+path = "fuzz_targets/html.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sheet"
+path = "fuzz_targets/sheet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ical"
+path = "fuzz_targets/ical.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vcard"
+path = "fuzz_targets/vcard.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "openpgp"
+path = "fuzz_targets/openpgp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "charset"
+path = "fuzz_targets/charset.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "imap"
+path = "fuzz_targets/imap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "smtp"
+path = "fuzz_targets/smtp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "po"
+path = "fuzz_targets/po.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jmap_address"
+path = "fuzz_targets/jmap_address.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jmap_discovery"
+path = "fuzz_targets/jmap_discovery.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jmap_session"
+path = "fuzz_targets/jmap_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jmap_response"
+path = "fuzz_targets/jmap_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jmap_event_stream"
+path = "fuzz_targets/jmap_event_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ews"
+path = "fuzz_targets/ews.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "link"
+path = "fuzz_targets/link.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "autoconfig"
+path = "fuzz_targets/autoconfig.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ews_autodiscover"
+path = "fuzz_targets/ews_autodiscover.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ews_ntlm"
+path = "fuzz_targets/ews_ntlm.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dav_xml"
+path = "fuzz_targets/dav_xml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dav_apply"
+path = "fuzz_targets/dav_apply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dav_answers"
+path = "fuzz_targets/dav_answers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dav_discovery"
+path = "fuzz_targets/dav_discovery.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dav_document"
+path = "fuzz_targets/dav_document.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pst"
+path = "fuzz_targets/pst.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "oab"
+path = "fuzz_targets/oab.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rtf"
+path = "fuzz_targets/rtf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tnef"
+path = "fuzz_targets/tnef.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mailbox_file"
+path = "fuzz_targets/mailbox_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "smime"
+path = "fuzz_targets/smime.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pkcs12"
+path = "fuzz_targets/pkcs12.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "assuan"
+path = "fuzz_targets/assuan.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "smime_decrypt"
+path = "fuzz_targets/smime_decrypt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "header_block"
+path = "fuzz_targets/header_block.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "keylock"
+path = "fuzz_targets/keylock.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sasl_failure"
+path = "fuzz_targets/sasl_failure.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "openpgp_decrypt"
+path = "fuzz_targets/openpgp_decrypt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "spell"
+path = "fuzz_targets/spell.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "svg"
+path = "fuzz_targets/svg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zimbra"
+path = "fuzz_targets/zimbra.rs"
+test = false
+doc = false
+bench = false

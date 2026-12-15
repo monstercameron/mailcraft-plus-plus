@@ -1,0 +1,32 @@
+services:
+  mail:
+    image: ${MAIL_IMAGE:-personal-mail:dev}
+    build: .
+    ports:
+      - "127.0.0.1:8772:8772"
+    secrets:
+      - mail_key
+    environment:
+      MAIL_RECEIVE_ONLY: ${MAIL_RECEIVE_ONLY:-0}
+      MAIL_KEY_FILE: /run/secrets/mail_key
+      MAIL_ORIGIN: ${MAIL_ORIGIN:-http://127.0.0.1:8772}
+      RELAY_PASSWORD: ${RELAY_PASSWORD:-}
+      TYPESAFE_API_KEY: ${TYPESAFE_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-6-luna}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_ENDPOINT: ${LLM_ENDPOINT:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+    volumes:
+      - personal-mail-data:/data
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    restart: unless-stopped
+volumes:
+  personal-mail-data:
+
+secrets:
+  mail_key:
+    file: ${MAIL_KEY_PATH:?Set MAIL_KEY_PATH to a private file with 64 random hex characters}

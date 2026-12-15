@@ -1,0 +1,821 @@
+// SPDX-FileCopyrightText: MailCraft contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! MailCraft owns classification, selection, rule order and mutations.
+use crate::mirror::{self, request};
+use crate::neural::{self, Label};
+use crate::spam;
+use mailcraft_engine::cmd::account::{apply_sync, sync_request};
+use mailcraft_model::neural_queue::{PARALLEL, Queue, Retry};
+use mailcraft_model::sync::SyncResult;
+use mailcraft_model::{FolderKind, Id, Message, Rgb};
+use mailcraft_ui_egui::MailApp;
+use serde_json::json;
+use std::collections::{HashMap, HashSet};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+};
+type Result<T> = std::result::Result<T, String>;
+enum Screening {
+    Scored(Option<f64>),
+    Review(serde_json::Value),
+    Reviewed(spam::Verdict),
+}
+type Decision = (Vec<f64>, Screening);
+const MAX_REVIEWS: usize = 2;
+struct Scan {
+    opening: u64,
+    scope: (Id, u32, u32),
+    after: u32,
+    rx: mpsc::Receiver<Result<mirror::Index>>,
+}
+struct Job {
+    id: Id,
+    account: Id,
+    epoch: u32,
+    uid: u32,
+    opening: u64,
+    identity: String,
+    labels: Vec<Label>,
+    auto: bool,
+    stop: Arc<AtomicBool>,
+    downloading: Arc<AtomicBool>,
+    reviewing: bool,
+    waiting: Option<Decision>,
+    rx: mpsc::Receiver<Result<Decision>>,
+}
+#[derive(Default)]
+pub struct Filter {
+    wizard: Option<crate::category_wizard::Wizard>,
+    pub open: bool,
+    editor: Option<CategoryEditor>,
+    active: Vec<Job>,
+    scan: Option<Scan>,
+    scan_retry: Retry,
+    caught_up: bool,
+    manual_wait: HashMap<Id, Retry>,
+    waiting: usize,
+    retry_in: u64,
+    background_checked: usize,
+    junk: usize,
+    reviewed: usize,
+    confirmed: usize,
+    held: usize,
+
+    queue: VecDeque<Id>,
+    notice: String,
+    ran: usize,
+    requested: usize,
+    filed: usize,
+    processed: std::collections::HashSet<Id>,
+    counts: Vec<(usize, usize)>,
+    counted_at: Option<(Id, u64, u64)>,
+}
+#[derive(Default)]
+struct CategoryEditor {
+    label: Option<Label>,
+    name: String,
+    description: String,
+    include: String,
+    exclude: String,
+    folder: Option<Id>,
+    error: String,
+}
+impl CategoryEditor {
+    fn edit(l: &Label) -> Self {
+        Self {
+            label: Some(l.clone()),
+            name: l.name.clone(),
+            description: l.hint.clone(),
+            include: l.include.clone(),
+            exclude: l.exclude.clone(),
+            folder: Some(l.folder),
+            error: String::new(),
+        }
+    }
+    fn save(&self, app: &mut MailApp, account: Id) -> Result<()> {
+        let target = if let Some(ref l) = self.label {
+            l.clone()
+        } else {
+            let same = |l: &Label| mailcraft_model::sync::same_category(&l.name, self.name.trim());
+            if neural::labels(&app.session.mailbox, account).iter().any(same) {
+                return Err("That category already has a rule. Use Edit to refine it.".into());
+            }
+            let hint = self.description.chars().take(100).collect::<String>();
+            neural::add(&mut app.session, account, &self.name, &hint, "#2F6FD0", self.folder)?;
+            neural::labels(&app.session.mailbox, account).into_iter().find(same).ok_or("Could not find the new category.")?
+        };
+        neural::refine(&mut app.session, account, &target, &self.description, &self.include, &self.exclude)
+    }
+    fn show(&mut self, app: &mut MailApp, account: Id, ui: &mut egui::Ui, ready: bool) -> Option<bool> {
+        ui.spacing_mut().item_spacing.y = 8.;
+        if self.label.is_some() {
+            ui.heading(format!("Refine {}", self.name));
+            if let Some(folder) = self.folder {
+                ui.weak(format!("Move to  ›  {}", app.session.mailbox.folder_path(folder)));
+            }
+        } else {
+            ui.heading("New category");
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.name).hint_text("Category name").desired_width(225.).char_limit(48));
+                let mb = &app.session.mailbox;
+                let caption = self.folder.and_then(|id| mb.folder(id)).map_or("Matching folder", |f| &f.name);
+                egui::ComboBox::from_id_salt("neural-folder").selected_text(caption).width(200.).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.folder, None, "Matching folder");
+                    for f in mb.folders.iter().filter(|f| neural::safe_folder(mb, account, f.id)) {
+                        ui.selectable_value(&mut self.folder, Some(f.id), mb.folder_path(f.id));
+                    }
+                });
+            });
+            ui.weak("A matching folder uses the category name. MailCraft creates it if needed.");
+        }
+        ui.separator();
+        for (title, field, example) in [
+            ("What belongs here", &mut self.description, "Travel bookings and changes to confirmed trips"),
+            ("Include", &mut self.include, "Flight confirmations, hotel reservations, train tickets"),
+            ("Exclude", &mut self.exclude, "Fare alerts, travel deals and loyalty offers"),
+        ] {
+            ui.strong(title);
+            ui.add(egui::TextEdit::multiline(field).desired_width(f32::INFINITY).desired_rows(2).char_limit(240).hint_text(example));
+        }
+        ui.weak("Jev uses these details on future checks. Use general examples without private information. Existing mail stays in place.");
+        if !self.error.is_empty() {
+            ui.label(&self.error);
+        }
+        let mut done = None;
+        ui.horizontal(|ui| {
+            let caption = if self.label.is_some() { "Save changes" } else { "Create category" };
+            if mailcraft_ui_egui::widgets::primary_button(ui, caption, ready && !self.name.trim().is_empty()).clicked() {
+                match self.save(app, account) {
+                    Ok(()) => done = Some(true),
+                    Err(e) => self.error = e,
+                }
+            }
+            if ui.button("Cancel").clicked() {
+                done = Some(false)
+            }
+        });
+        done
+    }
+}
+
+fn text(m: &Message) -> String {
+    m.body
+        .html
+        .as_deref()
+        .map(|html| mailcraft_html::quote_to_text(&mailcraft_html::quotable(html)))
+        .unwrap_or_else(|| m.body.text.clone())
+        .split_whitespace()
+        .take(500)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(2400)
+        .collect()
+}
+impl Filter {
+    pub fn wake_arrivals(&mut self) {
+        self.caught_up = false;
+        if self.scan_retry.delay == 0 {
+            self.scan_retry.due = 0;
+        }
+    }
+    pub fn activity(&self, rows: &mut mailcraft_ui_egui::message_activity::MessageActivity) {
+        for job in &self.active {
+            if job.waiting.is_none() {
+                rows.report(job.id, if job.reviewing { "Luna is reviewing possible junk" } else { "Jev is checking this message" });
+            }
+        }
+    }
+    pub fn running(&self) -> bool {
+        !self.active.is_empty() || !self.queue.is_empty()
+    }
+    fn enqueue(&mut self, ids: Vec<Id>, ctx: &egui::Context) {
+        self.ran = 0;
+        self.filed = 0;
+        self.requested = ids.len();
+        self.queue = ids.into();
+        self.notice.clear();
+        ctx.request_repaint();
+    }
+    pub fn status(&self, auto: bool) -> String {
+        let reviewing = self.active.iter().filter(|job| job.reviewing).count();
+        if reviewing > 0 {
+            return format!("Luna · {reviewing} reviewing");
+        }
+        if !self.active.is_empty() || !self.queue.is_empty() {
+            if self.requested > self.ran && self.running() {
+                format!("Jev  {} / {}", self.ran, self.requested)
+            } else {
+                format!("Jev · {} active", self.active.len())
+            }
+        } else if self.waiting > 0 {
+            format!("Jev · {} waiting", self.waiting)
+        } else if auto {
+            "Jev watching".into()
+        } else {
+            "Jev idle".into()
+        }
+    }
+    fn cancel(&mut self, automatic: bool) {
+        self.active.retain(|job| {
+            if job.auto != automatic {
+                return true;
+            }
+            job.stop.store(true, Ordering::Relaxed);
+            false
+        });
+        if automatic {
+            self.scan = None;
+            self.caught_up = false;
+            self.scan_retry = Retry::default();
+            self.waiting = 0;
+        } else {
+            self.queue.clear();
+            self.manual_wait.clear();
+        }
+    }
+    fn begin(&mut self, app: &MailApp, account: Id, id: Id, auto: bool, ctx: &egui::Context) -> Result<()> {
+        let mb = &app.session.mailbox;
+        let m = mb
+            .message(id)
+            .filter(|m| m.account == account && Some(m.folder) == mb.folder_of_kind(account, FolderKind::Inbox) && !m.draft && m.uid != 0)
+            .ok_or("Select a received Inbox message.")?;
+        let epoch = mb.folder(m.folder).ok_or("Inbox unavailable")?.uid_validity;
+        let labels = neural::labels(mb, account);
+        let check_spam = app.ui.neural_spam && spam::eligible(mb, account, id);
+        let second_pass = app.ui.neural_luna_review && check_spam;
+        if labels.is_empty() && !app.ui.neural_spam {
+            return Err("Add a label and destination first.".into());
+        }
+        let (tx, rx) = mpsc::channel();
+        let id = m.id;
+        let uid = m.uid;
+        let key = app.session.mailbox.account(account).ok_or("Account unavailable")?.email.clone();
+        let subject = m.subject.chars().take(350).collect::<String>();
+        let sender = m.from.email.chars().take(256).collect::<String>();
+        let private = !crate::list_summaries::allowed(m);
+        let excerpt = (!m.unfetched && !private).then(|| text(m));
+        let identity = m.message_id.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let downloading = Arc::new(AtomicBool::new(m.unfetched));
+        self.active.push(Job {
+            reviewing: false,
+            waiting: None,
+            downloading: downloading.clone(),
+            id,
+            account,
+            epoch,
+            uid,
+            opening: app.session.openings(),
+            identity: identity.clone(),
+            labels: labels.clone(),
+            auto,
+            stop: stop.clone(),
+            rx,
+        });
+        let ctx = ctx.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let answer: Result<Decision> = async {
+                if private {
+                    return Ok((vec![0.0; labels.len()], Screening::Scored(None)));
+                }
+                // With only spam screening enabled, protected senders need no model call or retry.
+                if labels.is_empty() && !check_spam {
+                    return Ok((Vec::new(), Screening::Scored(None)));
+                }
+                let body = match excerpt {
+                    Some(b) => b,
+                    None => {
+                        let data = json!({"Email":key,"Validity":epoch,"UID":uid});
+                        match request("/store/gmail-message", Some(data), stop.clone(), 8 << 20).await {
+                            Ok(mime) => {
+                                let msg = mailcraft_mime_model::parse(&mime);
+                                if msg.message_id != identity {
+                                    return Err("Message changed. Sync first.".into());
+                                }
+                                if !crate::list_summaries::allowed(&msg) {
+                                    return Ok((vec![0.0; labels.len()], Screening::Scored(None)));
+                                }
+                                text(&msg)
+                            }
+                            // An oversized attachment never blocks a header-only decision.
+                            Err(mirror::TOO_LARGE) => String::new(),
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                };
+                downloading.store(false, Ordering::Relaxed);
+                ctx.request_repaint();
+                let state = json!({"sender":sender,"subject":subject,"excerpt":body});
+                let mut scores = Vec::new();
+                let mut spam_score = None;
+                let mut chunks = labels.chunks(15);
+                loop {
+                    let batch = chunks.next().unwrap_or_default();
+                    let ask_spam = check_spam && spam_score.is_none();
+                    if batch.is_empty() && !ask_spam {
+                        break;
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        return Err("Stopped".into());
+                    }
+                    let mut data = neural::questions(&state, batch);
+                    if ask_spam {
+                        data["questions"]["spam"] = spam::question();
+                    }
+                    let raw = request("/tunnel/jev", Some(data), stop.clone(), 1 << 20).await?;
+                    if ask_spam {
+                        spam_score = Some(spam::score(&raw)?);
+                        let mut reply: serde_json::Value = serde_json::from_slice(&raw).map_err(|_| "Invalid Jev answer")?;
+                        reply["answers"].as_object_mut().ok_or("Missing answers")?.remove("spam");
+                        scores.extend(neural::scores(&serde_json::to_vec(&reply).map_err(|_| "Invalid Jev answer")?, batch.len())?);
+                    } else {
+                        scores.extend(neural::scores(&raw, batch.len())?);
+                    }
+                }
+                let screening = if spam::needs_review(spam_score, second_pass) { Screening::Review(state) } else { Screening::Scored(spam_score) };
+                Ok((scores, screening))
+            }
+            .await;
+            let _ = tx.send(answer);
+            ctx.request_repaint();
+        });
+        Ok(())
+    }
+    fn scan_arrivals(&mut self, app: &mut MailApp, account: Id, ctx: &egui::Context, now: u64) {
+        let Some(scope) = app.ui.neural_after else { return };
+        let mb = &app.session.mailbox;
+        let Some(f) = mb.folder_of_kind(account, FolderKind::Inbox).and_then(|id| mb.folder(id)) else { return };
+        if scope.0 != account || scope.1 != f.uid_validity || scope.1 == 0 {
+            self.cancel(true);
+            self.notice = "Inbox identity changed. Enable the filter again after sync.".into();
+            app.ui.neural_after = None;
+            return;
+        }
+        if mb.neural_queue.as_ref().is_none_or(|q| q.scope() != scope) {
+            self.cancel(true);
+            app.session.mailbox.neural_queue = Some(Queue::new(scope));
+            app.session.mailbox_changed();
+        }
+        if let Some(scan) = &self.scan {
+            let answer = match scan.rx.try_recv() {
+                Ok(v) => v,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(_) => Err("Inbox scan interrupted".into()),
+            };
+            let Some(scan) = self.scan.take() else { return };
+            if scan.opening != app.session.openings()
+                || scan.scope != scope
+                || app.session.mailbox.neural_queue.as_ref().is_none_or(|q| q.through != scan.after)
+            {
+                self.caught_up = false;
+                return;
+            }
+            match answer.and_then(|index| Self::accept_page(app, account, index)) {
+                Ok(count) => {
+                    // A concurrent push may have cleared caught_up while this page was loading.
+                    self.caught_up &= count == 0;
+                    self.scan_retry = Retry::default();
+                }
+                Err(e) => {
+                    self.caught_up = false;
+                    self.scan_retry.fail(now);
+                    self.notice = e;
+                }
+            }
+        }
+        if self.caught_up || now < self.scan_retry.due || app.offline() || app.syncing() || crate::storage::pending() {
+            return;
+        }
+        let mb = &app.session.mailbox;
+        let Some(q) = &mb.neural_queue else { return };
+        let room = q.room();
+        if room == 0 || q.pending.len() >= 32 && q.pending.values().any(|r| r.due == 0) {
+            return;
+        }
+        let Some(email) = mb.account(account).map(|a| a.email.clone()) else { return };
+        let after = q.through;
+        let (tx, rx) = mpsc::channel();
+        self.caught_up = true;
+        self.scan = Some(Scan { opening: app.session.openings(), scope, after, rx });
+        let ctx = ctx.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = mirror::arrivals(&email, scope.1, after, room).await.map_err(str::to_owned);
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+    fn accept_page(app: &mut MailApp, account: Id, index: mirror::Index) -> Result<usize> {
+        if index.rows.is_empty() {
+            return Ok(0);
+        }
+        let uids: Vec<_> = index.rows.iter().map(|row| row.uid).collect();
+        let req = sync_request(&app.session, account).map_err(|_| "Inbox unavailable")?;
+        let delta = mirror::delta(&req, index, false)?;
+        if !delta.new.is_empty() {
+            let sync = SyncResult { account, email: req.account.email, folders: vec![delta], ..Default::default() };
+            apply_sync(&mut app.session, sync).map_err(|_| "Could not receive the new mail")?;
+        }
+        let mb = &app.session.mailbox;
+        let inbox = mb.folder_of_kind(account, FolderKind::Inbox).ok_or("Inbox unavailable")?;
+        let available: HashSet<_> = mb.messages_in(inbox).filter(|m| !m.draft).map(|m| m.uid).collect();
+        let Some(q) = app.session.mailbox.neural_queue.as_mut() else { return Err("Filter stopped".into()) };
+        for &uid in &uids {
+            q.observe(uid, available.contains(&uid));
+        }
+        app.session.mailbox_changed();
+        Ok(uids.len())
+    }
+    fn collect(&mut self, app: &mut MailApp, account: Id, now: u64, ctx: &egui::Context) {
+        for index in (0..self.active.len()).rev() {
+            let Some(active) = self.active.get_mut(index) else { continue };
+            let answer = if let Some(ready) = active.waiting.take() {
+                Ok(ready)
+            } else {
+                match active.rx.try_recv() {
+                    Ok(r) => r,
+                    Err(mpsc::TryRecvError::Empty) => continue,
+                    Err(_) => Err("Classification interrupted".into()),
+                }
+            };
+            let mut job = self.active.swap_remove(index);
+            let mb = &app.session.mailbox;
+            if job.account != account || job.opening != app.session.openings() {
+                continue;
+            }
+            let current = mb.message(job.id).is_some_and(|m| {
+                m.account == account
+                    && m.message_id == job.identity
+                    && m.uid == job.uid
+                    && !m.draft
+                    && mb.folder(m.folder).is_some_and(|f| f.kind == FolderKind::Inbox && f.uid_validity == job.epoch)
+            });
+            if !current {
+                if let Some(q) = app.session.mailbox.neural_queue.as_mut()
+                    && q.epoch == job.epoch
+                    && q.finish(job.uid)
+                {
+                    app.session.mailbox_changed();
+                }
+                self.notice = "Skipped an item that changed while filtering.".into();
+                continue;
+            }
+            // Recheck eligibility before sharing any excerpt with a second provider.
+            // Each job stays in the same slot and keeps its original Jev category scores.
+            let can_review = app.ui.neural_spam
+                && app.ui.neural_luna_review
+                && spam::eligible(mb, account, job.id)
+                && mb.message(job.id).is_some_and(crate::list_summaries::allowed);
+            let answer = match answer {
+                Ok((scores, Screening::Review(state))) if can_review && !app.offline() && crate::web::writer() => {
+                    if self.active.iter().filter(|j| j.reviewing).count() >= MAX_REVIEWS {
+                        job.waiting = Some((scores, Screening::Review(state)));
+                        self.active.push(job);
+                        continue;
+                    }
+                    let (tx, rx) = mpsc::channel();
+                    job.rx = rx;
+                    job.reviewing = true;
+                    let stop = job.stop.clone();
+                    let wake = ctx.clone();
+                    self.active.push(job);
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let reply = crate::assistant::review_junk(&wake, spam::prompt(&state), stop).await;
+                        let verdict = spam::verdict(reply.as_deref().map_err(|e| *e));
+                        let _ = tx.send(Ok((scores, Screening::Reviewed(verdict))));
+                        wake.request_repaint();
+                    });
+                    continue;
+                }
+                other => other,
+            };
+            let result = answer.and_then(|(scores, screening)| {
+                if matches!(screening, Screening::Review(_)) || (job.reviewing && !can_review) {
+                    return Ok("Review stopped. Left in Inbox.".to_string());
+                }
+                if let Screening::Reviewed(verdict) = screening {
+                    self.reviewed += 1;
+                    match verdict {
+                        spam::Verdict::Junk => {
+                            if spam::move_to_junk(&mut app.session, account, job.id)? {
+                                self.junk += 1;
+                                self.confirmed += 1;
+                                return Ok("Luna confirmed junk → Junk E-mail".into());
+                            }
+                            return Ok("Message changed. Left in Inbox.".into());
+                        }
+                        spam::Verdict::Legitimate => {}
+                        spam::Verdict::Unsure | spam::Verdict::Unavailable => {
+                            self.held += 1;
+                            return Ok(if verdict == spam::Verdict::Unsure {
+                                "Luna was unsure. Left in Inbox."
+                            } else {
+                                "Luna review unavailable. Left in Inbox."
+                            }
+                            .into());
+                        }
+                    }
+                }
+                if job.labels != neural::labels(&app.session.mailbox, account) {
+                    return Err("Filing rules changed".into());
+                }
+                if app.ui.neural_spam
+                    && let Screening::Scored(Some(score)) = screening
+                    && spam::apply(&mut app.session, account, job.id, score)?
+                {
+                    self.junk += 1;
+                    return Ok("Likely spam → Junk Email".to_string());
+                }
+                neural::apply(&mut app.session, account, job.id, &job.labels, &scores)
+            });
+            match result {
+                Ok(summary) => {
+                    self.processed.insert(job.id);
+                    self.manual_wait.remove(&job.id);
+                    if let Some(q) = app.session.mailbox.neural_queue.as_mut()
+                        && q.epoch == job.epoch
+                        && q.finish(job.uid)
+                    {
+                        app.session.mailbox_changed();
+                    }
+                    if job.auto {
+                        self.background_checked += 1;
+                    } else {
+                        self.ran += 1;
+                        if app
+                            .session
+                            .mailbox
+                            .message(job.id)
+                            .is_some_and(|m| Some(m.folder) != app.session.mailbox.folder_of_kind(account, FolderKind::Inbox))
+                        {
+                            self.filed += 1;
+                        }
+                    }
+                    self.notice = summary;
+                }
+                Err(reason) => {
+                    self.notice = reason;
+                    if job.auto {
+                        if let Some(q) = app.session.mailbox.neural_queue.as_mut() {
+                            q.retry(job.uid, now);
+                            app.session.mailbox_changed();
+                        }
+                    } else {
+                        self.manual_wait.entry(job.id).or_default().fail(now);
+                        self.queue.push_back(job.id);
+                    }
+                }
+            }
+        }
+    }
+    // Keep at most three MIME downloads in memory while up to ten small
+    // classification requests run. A retry deadline holds neither slot.
+    fn loading_limit(&self) -> bool {
+        self.active.iter().filter(|j| j.downloading.load(Ordering::Relaxed)).count() >= 3
+    }
+    fn drive(&mut self, app: &mut MailApp, account: Id, ctx: &egui::Context) {
+        if !crate::web::writer() {
+            if self.running() {
+                self.cancel(true);
+                self.cancel(false);
+            }
+            return;
+        }
+        let now = js_sys::Date::now() as u64;
+        self.collect(app, account, now, ctx);
+        if app.offline() || crate::storage::status() != "Synced" {
+            return;
+        }
+        if app.ui.neural_after.is_some() {
+            self.scan_arrivals(app, account, ctx, now);
+            if !self.caught_up || app.session.mailbox.neural_queue.as_ref().is_some_and(|q| !q.pending.is_empty()) {
+                ctx.request_repaint_after(std::time::Duration::from_secs(1));
+            }
+        }
+        let mut running: HashSet<_> = self.active.iter().map(|job| job.uid).collect();
+        if let Some(scope) = app.ui.neural_after
+            && let Some(q) = &app.session.mailbox.neural_queue
+            && q.scope() == scope
+        {
+            let due = q.due(now, &running);
+            let mb = &app.session.mailbox;
+            let Some(inbox) = mb.folder_of_kind(account, FolderKind::Inbox) else { return };
+            let ids: HashMap<_, _> = mb.messages_in(inbox).filter(|m| !m.draft).map(|m| (m.uid, m.id)).collect();
+            for uid in due {
+                if self.loading_limit() {
+                    break;
+                }
+                let Some(id) = ids.get(&uid).copied().filter(|id| !self.processed.contains(id)) else {
+                    if let Some(q) = app.session.mailbox.neural_queue.as_mut() {
+                        q.finish(uid);
+                        app.session.mailbox_changed();
+                    }
+                    continue;
+                };
+                if self.queue.contains(&id) {
+                    continue;
+                }
+                if let Err(reason) = self.begin(app, account, id, true, ctx) {
+                    self.notice = reason;
+                    if let Some(q) = app.session.mailbox.neural_queue.as_mut() {
+                        q.retry(uid, now);
+                        app.session.mailbox_changed();
+                    }
+                } else {
+                    running.insert(uid);
+                }
+            }
+        }
+        // A waiting retry never occupies a network slot or blocks more recent mail.
+        for _ in 0..self.queue.len() {
+            if self.active.len() >= PARALLEL || self.loading_limit() {
+                break;
+            }
+            let Some(id) = self.queue.pop_front() else { break };
+            if self.manual_wait.get(&id).is_some_and(|r| r.due > now) {
+                self.queue.push_back(id);
+                continue;
+            }
+            if self.active.iter().any(|job| job.id == id) {
+                continue;
+            }
+            if let Err(reason) = self.begin(app, account, id, false, ctx) {
+                self.notice = reason;
+                self.manual_wait.remove(&id);
+            }
+        }
+        let queued = app.session.mailbox.neural_queue.as_ref().filter(|q| Some(q.scope()) == app.ui.neural_after);
+        let pending = queued.into_iter().flat_map(|q| q.pending.values()).chain(self.manual_wait.values());
+        let delayed: Vec<_> = pending.filter(|r| r.due > now).map(|r| r.due).collect();
+        self.waiting = delayed.len() + usize::from(self.scan_retry.delay > 0);
+        self.retry_in = delayed
+            .into_iter()
+            .chain((self.scan_retry.delay > 0).then_some(self.scan_retry.due))
+            .min()
+            .unwrap_or(now)
+            .saturating_sub(now)
+            .div_ceil(1000);
+    }
+    pub fn ui(&mut self, app: &mut MailApp, account: Id, ctx: &egui::Context) {
+        let key = egui::Id::unique("neural-mail-filter");
+        if ctx.data_mut(|d| d.remove_temp::<bool>(key)).unwrap_or(false) {
+            self.open = true;
+        }
+        self.drive(app, account, ctx);
+        if self.running() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(300));
+        }
+        if !self.open {
+            return;
+        }
+        let mut opened = true;
+        egui::Window::new("Neural Mail Filter").id(egui::Id::unique("neural-filter-window"))
+        .default_size(egui::vec2(545.,625.)).min_height(410.).default_pos(egui::pos2(315.,144.)).resizable(true).vscroll(true).open(&mut opened).show(ctx,|ui|{
+            if let Some(editor)=&mut self.editor{
+                let ready=crate::web::writer() && crate::storage::status()=="Synced";
+                if let Some(saved)=editor.show(app,account,ui,ready) {
+                    if saved {self.notice=format!("{} saved. Jev will use it on the next check.",editor.name.trim());}
+                    self.editor=None;
+                }
+                return;
+            }
+            if let Some(wizard)=&mut self.wizard {
+                let ready=crate::web::writer() && self.active.is_empty() && self.queue.is_empty() && crate::storage::status()=="Synced";
+                if let Some(n)=wizard.ui(&mut app.session,account,ui,ready){
+                    self.wizard=None;
+                    if n>0 {self.notice=if n==1 {"Added a filing rule. Jev will use it on the next run.".into()} else {format!("Added {n} filing rules. Jev will use them on the next run.")};}
+                }
+                return;
+            }
+            let labels=neural::labels(&app.session.mailbox,account);
+            let busy=self.running();
+            let version=(account,app.session.openings(),app.session.rev());
+            if self.counted_at!=Some(version){
+                self.counts=neural::totals(&app.session.mailbox,account,&labels);
+                self.counted_at=Some(version);
+            }
+            ui.spacing_mut().item_spacing.y=7.;
+            ui.horizontal(|ui|{
+                if ui.add_enabled(crate::web::writer(),egui::Button::new("+ New category")).clicked(){
+                    self.editor=Some(CategoryEditor::default());
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                    if ui.button("Manage Rules…").clicked(){
+                        self.open=false;
+                        let _=app.run("ui.dialog",json!({"name":"rules"}));
+                    }
+                    if ui.button("Suggest categories...").on_hover_text("Find gaps using only messages in memory").clicked(){
+                        self.wizard=Some(crate::category_wizard::Wizard::scan(&app.session,account));
+                    }
+                });
+            });
+            ui.label("A message can have several categories. The first matching rule decides its folder.");
+            if labels.is_empty(){
+                ui.group(|ui|{
+                    ui.strong("Start with eight filing rules");
+                    ui.label("Travel, Careers, Receipts, Orders, Finance, Technology, Newsletters and Promotions");
+                    if ui.button("Create categories and folders").clicked(){
+                        for (name,hint,color) in neural::STARTERS{
+                            if let Err(e)=neural::add(&mut app.session,account,name,hint,color,None){self.notice=e;break;}
+                        }
+                    }
+                });
+            } else {
+                egui::ScrollArea::vertical().max_height(268.).id_salt("filter-rules").show(ui,|ui|{
+                    egui::Grid::new("filter-folders").num_columns(5).min_col_width(46.).spacing([14.,6.]).striped(true).show(ui,|ui|{
+                        ui.strong("Category");
+                        ui.strong("Total").on_hover_text("Tagged messages in local folders and the loaded Inbox page, including read mail");
+                        ui.strong("Unread");
+                        ui.strong("Move to");
+                        ui.label("");
+                        ui.end_row();
+                        for (l,(total,unread)) in labels.iter().zip(&self.counts){
+                            let Rgb(r,g,b)=l.color;
+                            ui.horizontal(|ui|{
+                                let (rect,_)=ui.allocate_exact_size(egui::vec2(11.,11.),egui::Sense::hover());
+                                ui.painter().rect_filled(rect,2.,egui::Color32::from_rgb(r,g,b));
+                                ui.add_sized([130.,20.],egui::Label::new(&l.name).truncate()).on_hover_text(&l.hint);
+                            });
+                            if *total>0{ui.strong(total.to_string());}else{ui.weak("0");}
+                            ui.label(unread.to_string());
+                            let folder_name=app.session.mailbox.folder(l.folder).map_or("",|f|&f.name);
+                            ui.add_sized([135.,20.],egui::Label::new(folder_name).truncate()).on_hover_text(folder_name);
+                            if ui.add_enabled(crate::web::writer(),egui::Button::new("Edit")).on_hover_text("Refine this category for Jev").clicked(){
+                                self.editor=Some(CategoryEditor::edit(l));
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+            }
+            ui.separator();
+            let inbox=app.session.mailbox.folder_of_kind(account,FolderKind::Inbox);
+            let ids:Vec<Id>=app.session.sel.messages.iter().copied().filter(|id|app.session.mailbox.message(*id).is_some_and(|m|Some(m.folder)==inbox&&m.uid!=0&&!m.draft)).collect();
+            let ready=crate::web::writer()&&!busy&&(!labels.is_empty()||app.ui.neural_spam)&&!app.offline()&&!app.syncing()&&crate::storage::status()=="Synced";
+            let mut auto=app.ui.neural_after.is_some();
+            if ui.add_enabled(crate::web::writer()&&(!labels.is_empty()||app.ui.neural_spam||auto),egui::Checkbox::new(&mut auto,"Automatically filter incoming mail on every page")).changed(){
+                self.cancel(true);
+                app.ui.neural_after=if auto{
+                    inbox.and_then(|id|app.session.mailbox.folder(id)).filter(|f|f.uid_validity!=0).map(|f|(account,f.uid_validity,f.uid_seen))
+                }else{None};
+                app.session.mailbox.neural_queue=app.ui.neural_after.map(Queue::new);
+                app.session.mailbox_changed();
+            }
+            ui.add_enabled_ui(crate::web::writer(),|ui|spam::settings(ui,&mut app.ui.neural_spam,&mut app.ui.neural_luna_review));
+            if self.reviewed>0 {
+                ui.weak(format!("Luna reviewed {} · {} confirmed junk · {} held in Inbox",self.reviewed,self.confirmed,self.held));
+            }
+            if auto{
+                let pending=app.session.mailbox.neural_queue.as_ref().map_or(0,|q|q.pending.len());
+                ui.weak(format!("{} new checked this session · {} queued or active · {} sent to Junk",self.background_checked,pending,self.junk));
+            }
+            if self.waiting>0{ui.label(format!("{} waiting · next retry in {}s",self.waiting,self.retry_in));}
+            if app.ui.neural_spam && app.ui.neural_luna_review {
+                ui.weak("Jev receives sender, subject and up to 2,400 characters. Borderline messages share the same excerpt with OpenAI through Go. No attachments. Filing stays local.");
+            }else{
+                ui.weak("TypeSafe Jev receives the sender, subject and up to 2,400 characters of text. Attachments stay private. Filing changes only MailCraft.");
+            }
+            ui.horizontal(|ui|{
+                if busy{
+                    ui.spinner();
+                    ui.strong(self.status(false));
+                    if ui.button("Stop").clicked(){
+                        if self.active.iter().any(|j|j.auto){
+                            app.ui.neural_after=None;
+                            app.session.mailbox.neural_queue=None;
+                            app.session.mailbox_changed();
+                            self.cancel(true);
+                        }
+                        self.cancel(false);self.notice="Stopped".into();
+                    }
+                }else{
+                    let recent=neural::recent(&app.session.mailbox,account,&self.processed);
+                    if ui.add_enabled(ready&&!recent.is_empty()&&crate::web::page_number()==0,egui::Button::new(format!("Filter newest {}",recent.len())))
+                        .on_hover_text("Run once on the most recent Inbox messages. Read and unread flags stay unchanged.").clicked(){
+                        self.enqueue(recent,ctx);
+                    }
+                    if ui.add_enabled(ready&&!ids.is_empty(),egui::Button::new(format!("Filter selected ({})",ids.len()))).clicked(){
+                        self.enqueue(ids,ctx);
+                    }
+                    ui.weak(self.status(auto));
+                }
+            });
+            if self.requested>0{
+                ui.add(egui::ProgressBar::new(self.ran as f32/self.requested as f32).desired_width(ui.available_width())
+                    .text(format!("{} of {} checked  ·  {} filed  ·  {} left in Inbox",self.ran,self.requested,self.filed,self.ran.saturating_sub(self.filed))));
+            }
+            if !self.notice.is_empty(){ui.label(&self.notice);}
+            else if !busy{ui.weak("Uncertain matches stay in Inbox.");}
+        });
+        self.open &= opened;
+        if !self.open {
+            self.wizard = None;
+            self.editor = None;
+        }
+    }
+}

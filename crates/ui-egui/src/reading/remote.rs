@@ -1,0 +1,1048 @@
+// SPDX-FileCopyrightText: MailCraft contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Pictures from the web: whether a message may show them, asking the host for them, and what
+//! the owner is told and can do about it.
+//!
+//! A picture on the web tells whoever serves it that the message was opened, when, and from
+//! what address. So none is asked for unless the owner said so, in one of five ways: "Download
+//! pictures" for the message at hand (it holds until the program closes), "Always download
+//! pictures from" its sender or from everybody at its sender's domain (remembered in the
+//! settings), the switch in File › Options that downloads them for mail from the owner's contacts
+//! (#891), or the one that downloads them for all mail (both off unless the owner turns them on).
+//! The last four do not hold for what is in Junk E-mail (or under it). A remembered sender or
+//! domain, and a contact, holds only for a message the receiving server vouches for
+//! ([`vouched`]): a `From:` line is anybody's to write, a contact's address too.
+//!
+//! This crate opens no connections and keeps no files. It hands an address to the host
+//! ([`Services::pictures`]) and takes back bytes or a refusal; the host is the one that checks
+//! where an address leads before it goes there, and the one that may keep what it brought on
+//! disk so as not to ask the same server again at the next start ([`Services::picture_cache`]).
+//! Where there is no such host (the browser, the tests) nothing is offered. A message in an account
+//! whose server stores every message encrypted has its pictures from another host alone
+//! ([`Services::jmap_pictures`], #1524), which the browser has too: that server fetches them, so that
+//! the sender doesn't see the reader ([`ask`] is the one place that chooses).
+//!
+//! What is asked of the host is bounded here: a few pictures at a time, so many for one message
+//! and so many bytes, each address once, and nothing for a message that is not on screen. A
+//! picture that failed is not tried again unless the owner says "Try again"; why it failed is
+//! kept with it and shown where it would have been. The bytes that come are kept in memory with
+//! the other pictures ([`Pictures`]) and are looked at as warily as an attachment's, whether the
+//! host downloaded them just now or kept them from before.
+//!
+//! [`Services::pictures`]: crate::Services::pictures
+//! [`Services::picture_cache`]: crate::Services::picture_cache
+//! [`Services::jmap_pictures`]: crate::Services::jmap_pictures
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError};
+
+use egui::{Color32, Sense, Stroke, Ui, vec2};
+pub use mailcraft_model::auth_results::vouched;
+use mailcraft_model::auth_results::{domain, sender};
+use mailcraft_model::{Account, Id, Message};
+use serde_json::{Value, json};
+
+use super::Place;
+use super::images::{self, Pictures, Remote};
+use super::view::Doc;
+use crate::jmap_mail::{JmapPictureJob, NoPicture};
+use crate::theme::{Tokens, regular, semibold};
+use crate::{MailApp, UiState, icons};
+
+/// Most pictures asked for on behalf of one message while the program runs; the rest stay
+/// placeholders.
+pub const MAX_PER_MESSAGE: usize = 60;
+/// Most bytes taken for one message's pictures; once that many have come, no more are asked for.
+pub const MAX_MESSAGE_BYTES: usize = 24 * 1024 * 1024;
+/// Largest picture taken from the host, in bytes (the host has the same limit of its own).
+pub const MAX_BYTES: usize = 8 * 1024 * 1024;
+/// How many pictures are on their way at a time.
+pub const AT_A_TIME: usize = 4;
+/// How long the host is waited on for one picture, in milliseconds (it gives up sooner by itself).
+pub const PATIENCE_MS: f64 = 60_000.0;
+/// How long an account's server that says it is busy is asked for no more pictures, in seconds, when it
+/// doesn't say how long; and the longest it is, whatever it says.
+const BUSY_SECS: u32 = 60;
+const MAX_BUSY_SECS: u32 = 3_600;
+const MAX_BUSY_MS: f64 = MAX_BUSY_SECS as f64 * 1000.0;
+/// Most senders whose pictures are always downloaded, and most domains.
+pub const MAX_SENDERS: usize = 500;
+pub const MAX_DOMAINS: usize = 500;
+/// Longest address of a sender that is remembered.
+const MAX_SENDER_LEN: usize = 320;
+/// Most messages the owner asked pictures for that are kept track of.
+const MAX_ASKED: usize = 500;
+/// Most messages whose share of the downloading is kept track of.
+const MAX_SPENT: usize = 200;
+/// Most addresses waiting for a turn.
+const MAX_WAITING: usize = 4 * MAX_PER_MESSAGE;
+/// Most messages waiting to have their failed pictures tried again.
+const MAX_RETRIES: usize = 32;
+
+/// Whether the pictures a message refers to on the web may be shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// This build has no way to download anything.
+    Unavailable,
+    /// It could, and the owner has not asked.
+    Blocked,
+    /// The owner asked: for this message, for its sender or its sender's domain, or for all mail.
+    Allowed,
+}
+
+/// A message, told from any other that might come to have its number (another mailbox opened).
+type Mark = (Id, i64, u64);
+
+fn mark(m: &Message) -> Mark {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (&m.message_id, &m.from.email, &m.subject).hash(&mut hasher);
+    (m.id, m.date, hasher.finish())
+}
+
+/// A picture the host is downloading.
+struct Flight {
+    message: Id,
+    url: Arc<str>,
+    answer: Answer,
+    /// When it was asked for (milliseconds).
+    since: f64,
+    /// Whether the host may keep it: not one of an opened Encrypted message's (#2413), whose
+    /// address is then neither logged nor touched in the host's cache.
+    keep: bool,
+}
+
+/// Where a picture on its way is to come from.
+enum Answer {
+    Direct(Receiver<Result<Vec<u8>, String>>),
+    Server(FromServer),
+}
+
+/// The account whose server is asked: the opening of the mailbox it is in, its id there and its session's address.
+/// What is said to one is said to no other, also at the same address: it may be about a picture one of them
+/// was sent.
+type Asked = (u64, Id, String);
+
+/// A picture an account's server was asked for (#1524), with what its refusal would be about.
+struct FromServer {
+    answer: Receiver<Result<Vec<u8>, NoPicture>>,
+    of: Asked,
+    /// The secret it went with, empty for a credential the host holds. `None` when nothing it says is news:
+    /// the server wasn't to be asked, or that secret is known to have been turned down already.
+    secret: Option<String>,
+}
+
+impl Answer {
+    fn try_recv(&self) -> Result<Result<Vec<u8>, NoPicture>, TryRecvError> {
+        match self {
+            Answer::Direct(answer) => answer.try_recv().map(|got| got.map_err(NoPicture::Direct)),
+            Answer::Server(server) => server.answer.try_recv(),
+        }
+    }
+}
+
+/// What downloading for one message has come to.
+#[derive(Clone, Copy, Debug, Default)]
+struct Spent {
+    asked: usize,
+    bytes: usize,
+}
+
+impl Spent {
+    fn out(self) -> bool {
+        self.asked >= MAX_PER_MESSAGE || self.bytes >= MAX_MESSAGE_BYTES
+    }
+}
+
+/// How a message's pictures are coming along.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    /// How many pictures on the web the message may ask for.
+    pub total: usize,
+    /// Downloaded, and pictures.
+    pub ready: usize,
+    /// Asked for or about to be.
+    pub waiting: usize,
+    pub failed: usize,
+    /// Not asked for: the message has more pictures, or heavier ones, than are downloaded for one.
+    pub left_out: usize,
+}
+
+/// The state of downloading pictures, for as long as the program runs.
+#[derive(Default)]
+pub struct RemotePictures {
+    /// Messages the owner said "Download pictures" for.
+    asked: VecDeque<Mark>,
+    /// Addresses that messages on screen are waiting for. Gathered while they are laid out and
+    /// taken up at the next frame: what is no longer on screen is no longer asked for. With
+    /// whether it was an opened Encrypted message's (#2413).
+    waiting: Vec<(Id, Arc<str>, bool)>,
+    flying: Vec<Flight>,
+    /// Pictures on their way from an account's server that are no longer wanted, and since when: still listened
+    /// to for what the server says of the account.
+    left: Vec<(FromServer, f64)>,
+    /// The accounts whose server asked to be left alone, and until when (milliseconds).
+    busy: HashMap<Asked, f64>,
+    /// The accounts whose server let the session be read and then refused a picture ([`NoPicture::Denied`]): the
+    /// secret it went with, and whether a Send/Receive with that one has started since.
+    denied: HashMap<Asked, (String, bool)>,
+    spent: VecDeque<(Id, Spent)>,
+    /// The frame arrivals were last looked for in.
+    ticked: Option<u64>,
+    /// Messages whose failed pictures the owner wants tried again: seen to when they are next
+    /// laid out.
+    retry: Vec<Id>,
+    /// The owner cleared what is kept of pictures: what is in memory goes at the next frame.
+    forget_all: bool,
+    /// The addresses of the contacts that the switch for the contacts' mail trusts, as of the
+    /// mailbox revision and number of contacts they were read at ([`from_contact`]).
+    pub(super) contacts: std::cell::RefCell<Option<((u64, usize), HashSet<String>)>>,
+}
+
+impl RemotePictures {
+    /// Let go of the pictures from the web kept in memory (the window is out of sight,
+    /// [`crate::out_of_sight`]), and of what was counted of them for each message: they are asked
+    /// for again (from the host's own cache first) when their message is next shown. What is on
+    /// its way is not waited for, and not kept, as when the owner clears the pictures. What the
+    /// owner allowed stays allowed.
+    pub(crate) fn let_go(&mut self, ctx: &egui::Context) {
+        self.leave_flying();
+        self.waiting.clear();
+        self.spent.clear();
+        Pictures::of(ctx).lock().unwrap_or_else(|e| e.into_inner()).let_go();
+    }
+
+    /// What is on its way is no longer wanted.
+    fn leave_flying(&mut self) {
+        self.left.extend(self.flying.drain(..).filter_map(|flight| match flight.answer {
+            Answer::Server(server) => Some((server, flight.since)),
+            Answer::Direct(_) => None,
+        }));
+    }
+
+    /// The secret of `account` was turned down, and that is dealt with: what is still on its way with it has
+    /// nothing to add.
+    pub(crate) fn refusal_heard(&mut self, account: Id) {
+        let flying = self.flying.iter_mut().filter_map(|flight| match &mut flight.answer {
+            Answer::Server(server) => Some(server),
+            Answer::Direct(_) => None,
+        });
+        flying.chain(self.left.iter_mut().map(|(server, _)| server)).filter(|server| server.of.1 == account).for_each(|server| server.secret = None);
+    }
+
+    /// A Send/Receive of the JMAP account `account` starts with `secret`: how it goes will say whether the server
+    /// takes that secret.
+    pub(crate) fn run_started(&mut self, account: Id, secret: &str) {
+        for (_, (denied, tried)) in self.denied.iter_mut().filter(|(of, _)| of.1 == account) {
+            *tried = denied.as_str() == secret;
+        }
+    }
+
+    /// And it went well: what was refused since it started is judged by the next one.
+    pub(crate) fn run_went_well(&mut self, account: Id) {
+        self.denied.retain(|of, (_, tried)| of.1 != account || !*tried);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiting_len(&self) -> usize {
+        self.waiting.len()
+    }
+
+    fn spent(&self, message: Id) -> Spent {
+        self.spent.iter().find(|(id, _)| *id == message).map(|(_, spent)| *spent).unwrap_or_default()
+    }
+
+    fn spend(&mut self, message: Id, asked: usize, bytes: usize) {
+        match self.spent.iter_mut().find(|(id, _)| *id == message) {
+            Some((_, spent)) => {
+                spent.asked = spent.asked.saturating_add(asked);
+                spent.bytes = spent.bytes.saturating_add(bytes);
+            }
+            None => {
+                if self.spent.len() >= MAX_SPENT {
+                    self.spent.pop_front();
+                }
+                self.spent.push_back((message, Spent { asked, bytes }));
+            }
+        }
+    }
+
+    /// Give `message` back what `asked` of its pictures cost: they are to be asked for again.
+    fn refund(&mut self, message: Id, asked: usize) {
+        if let Some((_, spent)) = self.spent.iter_mut().find(|(id, _)| *id == message) {
+            spent.asked = spent.asked.saturating_sub(asked);
+        }
+    }
+
+    /// How many pictures are on their way.
+    pub fn flying(&self) -> usize {
+        self.flying.len()
+    }
+
+    /// Pretend the pictures on their way were asked for `ms` milliseconds earlier.
+    #[cfg(test)]
+    pub fn age(&mut self, ms: f64) {
+        for flight in &mut self.flying {
+            flight.since -= ms;
+        }
+        self.busy.values_mut().for_each(|until| *until -= ms);
+    }
+}
+
+/// Whether pictures from `address` are always downloaded.
+pub fn sender_remembered(ui: &UiState, address: &str) -> bool {
+    sender(address).is_some_and(|address| ui.picture_senders.iter().take(MAX_SENDERS).any(|kept| kept.trim().eq_ignore_ascii_case(&address)))
+}
+
+/// Whether pictures from everybody at the domain of `address` are always downloaded: that
+/// domain itself, not the ones under it or above it.
+pub fn domain_remembered(ui: &UiState, address: &str) -> bool {
+    let Some(of_sender) = sender(address).and_then(|address| domain(&address)) else { return false };
+    ui.picture_domains.iter().take(MAX_DOMAINS).any(|kept| domain(kept).is_some_and(|kept| kept == of_sender))
+}
+
+/// Whether `m` is in an account's Junk E-mail folder or under it.
+fn in_junk(app: &MailApp, m: &Message) -> bool {
+    app.session.mailbox.in_junk(m.folder)
+}
+
+/// Whether a remembered sender or domain stands for `m`'s sender, and the server vouches for it.
+fn remembered_and_vouched(app: &MailApp, m: &Message) -> bool {
+    (sender_remembered(&app.ui, &m.from.email) || domain_remembered(&app.ui, &m.from.email)) && vouched(app.session.mailbox.account(m.account), m)
+}
+
+/// A remembered sender or domain stands for `m`'s sender but nothing vouches for the address.
+fn remembered_unvouched(app: &MailApp, m: &Message) -> bool {
+    !in_junk(app, m)
+        && !app.ui.download_pictures
+        && (sender_remembered(&app.ui, &m.from.email) || domain_remembered(&app.ui, &m.from.email))
+        && !vouched(app.session.mailbox.account(m.account), m)
+}
+
+/// Whether `address` is one of the contacts' own addresses: that address exactly, letter case
+/// aside, and plain ASCII ([`sender`]), so that a lookalike stands for nobody. Not one of a
+/// contact an agent made or gave the address to, until the owner has edited that contact
+/// ([`mailcraft_model::Contact::by_agent`]).
+///
+/// This is asked at every frame, for the reading pane and for each row of a list, so the contacts
+/// are read once, into a set of the addresses, which is made again when the mailbox changes.
+pub fn from_contact(app: &MailApp, address: &str) -> bool {
+    let Some(address) = sender(address) else { return false };
+    let key = (app.session.rev(), app.session.mailbox.contacts.len());
+    // (Not `borrow_mut`: that panics when the cache is borrowed already, and this is asked at every
+    // frame. Then there is no answer to keep, and the contacts are read for this one.)
+    let Ok(mut kept) = app.remote_pictures.contacts.try_borrow_mut() else { return contact_addresses(app).contains(&address) };
+    if kept.as_ref().is_none_or(|(of, _)| *of != key) {
+        *kept = Some((key, contact_addresses(app)));
+    }
+    kept.as_ref().is_some_and(|(_, all)| all.contains(&address))
+}
+
+/// The addresses of the contacts the owner has made or confirmed ([`from_contact`]).
+fn contact_addresses(app: &MailApp) -> std::collections::HashSet<String> {
+    app.session.mailbox.contacts.values().filter(|c| !c.by_agent).flat_map(|c| c.emails.iter().filter_map(|e| sender(&e.value))).collect()
+}
+
+/// Whether the switch for the contacts' mail is on and `m`'s sender is a contact, before the
+/// server's word is asked for (the cheap tests first: this runs at every frame).
+fn contact_sender(app: &MailApp, m: &Message) -> bool {
+    app.ui.download_pictures_from_contacts && from_contact(app, &m.from.email)
+}
+
+/// The switch for the contacts' mail stands for `m`'s sender but nothing vouches for the address.
+fn contact_unvouched(app: &MailApp, m: &Message) -> bool {
+    !in_junk(app, m) && !app.ui.download_pictures && contact_sender(app, m) && !vouched(app.session.mailbox.account(m.account), m)
+}
+
+/// The account `m` is in now, when its server stores every message encrypted: that server is asked for
+/// the message's pictures, and nobody else (#1524). The account's own flag says so, kept in the mailbox
+/// from the server's last word. Not the message's (`parts_sealed`): that one goes along to an account
+/// that has no such server, and a message brought into this one hasn't got it.
+fn by_server<'a>(app: &'a MailApp, m: &Message) -> Option<&'a Account> {
+    app.session.mailbox.account(m.account).filter(|a| a.encrypted_bodies)
+}
+
+/// Whether this build can download the pictures of `m` at all.
+pub fn available(app: &MailApp, m: &Message) -> bool {
+    if by_server(app, m).is_some() { app.services.jmap_pictures.is_some() } else { app.services.pictures.is_some() }
+}
+
+/// Ask the host for the picture at `url` of `message`, by the way its account has: the one place an
+/// address goes out from. A server that turned the account's credential down is sent nothing more until the owner
+/// gives another (a message with many pictures would be as many failed sign-ins, and lock the account), nor is one
+/// that asked to be left alone until that is over, nor one that refused the picture itself until a Send/Receive went
+/// well: the host only looks for what it kept.
+fn ask(app: &MailApp, message: Id, url: String, keep: bool, now: f64) -> Option<Answer> {
+    let m = app.session.mailbox.messages.get(&message)?;
+    let Some(account) = by_server(app, m) else { return Some(Answer::Direct(app.services.pictures.as_ref()?(url, keep))) };
+    let (session, bearer) = account.jmap.as_ref().map(|server| (server.session.clone(), server.bearer)).unwrap_or_default();
+    // (None at hand: the host may have the picture from before, and says what is missing otherwise.)
+    let secret = app.jmap_secret(account.id).unwrap_or_default();
+    let of = (app.session.openings(), account.id, session.clone());
+    let hold = if app.jmap_refused.contains(&account.id) {
+        Some(NoPicture::Refused)
+    } else if app.remote_pictures.denied.get(&of).is_some_and(|(denied, _)| *denied == secret) {
+        Some(NoPicture::Denied)
+    } else {
+        app.remote_pictures.busy.get(&of).filter(|until| still_busy(**until, now)).map(|_| NoPicture::Busy(None))
+    };
+    let asked = hold.is_none().then(|| secret.clone());
+    let job = JmapPictureJob { email: account.email.clone(), session, bearer, secret, url, keep, hold };
+    let answer = app.services.jmap_pictures.as_ref()?(job);
+    Some(Answer::Server(FromServer { answer, of, secret: asked }))
+}
+
+/// Whether a server left alone until `until` still is. (One further off than it can have asked for is of a clock that
+/// was set back since.)
+fn still_busy(until: f64, now: f64) -> bool {
+    (now..=now + MAX_BUSY_MS).contains(&until)
+}
+
+/// What an account's server said of it when asked for a picture. A credential turned down for the session is so
+/// for everything the account does, as for a run ([`MailApp::jmap_secret_refused`]), unless the owner has
+/// given another since. What it answers to the picture's own request, a sender may have had a hand in: that holds
+/// this account's pictures and nothing else.
+fn heed(app: &mut MailApp, from: FromServer, why: &NoPicture, now: f64) {
+    let Some(secret) = from.secret else { return };
+    let (opening, account, _) = from.of;
+    let current = opening == app.session.openings() && app.jmap_secret(account).as_ref() == Some(&secret);
+    match why {
+        NoPicture::Refused if current && !app.jmap_refused.contains(&account) => {
+            app.jmap_secret_refused(account);
+            app.say_turned_down(account);
+        }
+        NoPicture::Denied if current => {
+            let denied = &mut app.remote_pictures.denied;
+            denied.retain(|of, _| of.0 == opening);
+            denied.insert(from.of, (secret, false));
+        }
+        NoPicture::Busy(secs) => {
+            let wait = secs.unwrap_or(BUSY_SECS).clamp(1, MAX_BUSY_SECS);
+            let busy = &mut app.remote_pictures.busy;
+            busy.retain(|_, until| still_busy(*until, now));
+            let until = busy.entry(from.of).or_insert(now);
+            *until = until.max(now + f64::from(wait) * 1000.0);
+        }
+        _ => {}
+    }
+}
+
+/// Whether `m` may show the pictures it refers to on the web.
+pub fn access(app: &MailApp, m: &Message) -> Access {
+    if !available(app, m) {
+        return Access::Unavailable;
+    }
+    // What an Encrypted message opened to fetches nothing because of a switch or a rule (what
+    // it says is the owner's own mail, and the address of a picture could carry it away). One
+    // sent with an encryption that can't tell it was changed (AES-CBC, 3DES) can be made to
+    // carry its text out in an address (EFAIL): nothing, whatever the owner says.
+    if let Some(authenticated) = app.session.decrypted_authenticated(m.id) {
+        return if authenticated && app.remote_pictures.asked.contains(&mark(m)) { Access::Allowed } else { Access::Blocked };
+    }
+    // What lands in Junk E-mail is trusted by nobody's say-so but the owner's, message by message.
+    let trusted = !in_junk(app, m)
+        && (app.ui.download_pictures
+            || remembered_and_vouched(app, m)
+            || (contact_sender(app, m) && vouched(app.session.mailbox.account(m.account), m)));
+    if trusted || app.remote_pictures.asked.contains(&mark(m)) { Access::Allowed } else { Access::Blocked }
+}
+
+/// Take in the pictures the host has brought, and hand it the next ones that messages on
+/// screen wait for. Once a frame, wherever it is called from.
+/// Tell the host whether the owner keeps downloaded pictures on this computer (#1346).
+pub(crate) fn tell_host_keeping(services: &crate::Services, ui: &UiState) {
+    services.pictures_memory_only.store(!ui.keep_pictures, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn tick(app: &mut MailApp, ctx: &egui::Context) {
+    let frame = images::frame(ctx);
+    let state = &mut app.remote_pictures;
+    if state.ticked == Some(frame) {
+        return;
+    }
+    state.ticked = Some(frame);
+    tell_host_keeping(&app.services, &app.ui);
+    if std::mem::take(&mut state.forget_all) {
+        // What is on its way was asked for before: it is not waited for, and not kept.
+        state.leave_flying();
+        state.waiting.clear();
+        state.spent.clear();
+        Pictures::of(ctx).lock().unwrap_or_else(|e| e.into_inner()).forget_remote();
+        ctx.request_repaint();
+    }
+    let now = crate::now_ms();
+    let mut landed: Vec<(Id, Arc<str>, Result<Vec<u8>, Arc<str>>, bool)> = Vec::new();
+    let mut heard: Vec<(FromServer, NoPicture)> = Vec::new();
+    for flight in std::mem::take(&mut state.flying) {
+        let answer = match flight.answer.try_recv() {
+            Ok(Ok(bytes)) => Ok(bytes),
+            Ok(Err(why)) => {
+                let said = why.clone().words();
+                // (Why may name the server: not for what an Encrypted message opened to.)
+                if flight.keep {
+                    log::debug!("a picture was not downloaded: {}", said.chars().take(200).collect::<String>());
+                }
+                if let Answer::Server(server) = flight.answer {
+                    heard.push((server, why));
+                }
+                Err(images::reason(&said))
+            }
+            // The host went away, or is taking longer than anything should.
+            Err(TryRecvError::Disconnected) => Err(Arc::from(tl!("the download stopped before it was done"))),
+            Err(TryRecvError::Empty) if now - flight.since > PATIENCE_MS => {
+                // (The computer may have slept: what the server says of the account is still heard.)
+                if let Answer::Server(server) = flight.answer {
+                    state.left.push((server, now));
+                }
+                Err(Arc::from(tl!("it took too long")))
+            }
+            Err(TryRecvError::Empty) => {
+                state.flying.push(flight);
+                continue;
+            }
+        };
+        landed.push((flight.message, flight.url, answer, flight.keep));
+    }
+    for (server, since) in std::mem::take(&mut state.left) {
+        match server.answer.try_recv() {
+            Ok(Err(why)) => heard.push((server, why)),
+            Err(TryRecvError::Empty) if now - since <= PATIENCE_MS => state.left.push((server, since)),
+            _ => {}
+        }
+    }
+    if !landed.is_empty() {
+        let pictures = Pictures::of(ctx);
+        let mut pictures = pictures.lock().unwrap_or_else(|e| e.into_inner());
+        for (message, url, answer, keep) in landed {
+            state.spend(message, 0, answer.as_ref().map_or(0, Vec::len));
+            // Whatever came is a stranger's bytes: a picture within the limits, or nothing.
+            let outcome = match answer {
+                Ok(bytes) if bytes.len() > MAX_BYTES => Err(Arc::from(tl!("it is too large to show"))),
+                Ok(bytes) if images::seems_a_picture(&bytes) => Ok(bytes),
+                Ok(bytes) => Err(Arc::from(images::not_a_picture(&bytes))),
+                Err(why) => Err(why),
+            };
+            if let (Err(_), Some(kept), true) = (&outcome, &app.services.picture_cache, keep) {
+                // Whatever the host may have kept from there is no use: it is not kept on.
+                kept.forget(&url);
+            }
+            pictures.set_remote(url, outcome.map_or_else(Remote::Failed, |bytes| Remote::Ready(Arc::new(bytes))), frame);
+        }
+        ctx.request_repaint();
+    }
+    // (Before anything more is asked for.)
+    for (server, why) in heard {
+        heed(app, server, &why, now);
+    }
+    // What was wanted a frame ago is asked for now, if its message may still show it: a say-so
+    // that was taken back in between is taken back for these too.
+    let waiting = std::mem::take(&mut app.remote_pictures.waiting);
+    let allowed = |message: &Id| app.session.mailbox.messages.get(message).is_some_and(|m| access(app, m) == Access::Allowed);
+    // A picture of an opened Encrypted message that has been let go of since is not asked for:
+    // its address came from what the message opened to, which the switches never stand for.
+    let still_opened = |message: &Id, opened: bool| !opened || app.session.decrypted_authenticated(*message).is_some();
+    let waiting: Vec<(Id, Arc<str>, bool)> =
+        waiting.into_iter().filter(|(message, _, opened)| still_opened(message, *opened) && allowed(message)).collect();
+    if !waiting.is_empty() && !app.session.prefs.offline {
+        let pictures = Pictures::of(ctx);
+        let pictures = pictures.lock().unwrap_or_else(|e| e.into_inner());
+        for (message, url, opened) in waiting {
+            let state = &app.remote_pictures;
+            if state.flying.len() >= AT_A_TIME {
+                // The rest is asked for again by its message, for as long as that is on screen.
+                break;
+            }
+            // Each address once: not one that is on its way, nor one whose fate is known.
+            if state.flying.iter().any(|flight| flight.url == url) || pictures.remote_peek(&url).is_some() || state.spent(message).out() {
+                continue;
+            }
+            // What an Encrypted message opened to is held in memory only, never kept on disk
+            // (#2413): not its pictures, nor the addresses they came from.
+            let keep = !opened && app.session.decrypted_authenticated(message).is_none();
+            let Some(answer) = ask(app, message, url.to_string(), keep, now) else { continue };
+            app.remote_pictures.spend(message, 1, 0);
+            app.remote_pictures.flying.push(Flight { message, url, answer, since: now, keep });
+        }
+    }
+    if !app.remote_pictures.flying.is_empty() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
+}
+
+/// `m` is on screen and may show its pictures: note which of them are still to come, so that
+/// they are asked for, and say how they are coming along.
+pub fn want(app: &mut MailApp, ctx: &egui::Context, m: &Message, doc: &Doc) -> Progress {
+    let mut progress = Progress { total: doc.remote.len().saturating_add(doc.remote_left_out), left_out: doc.remote_left_out, ..Progress::default() };
+    if doc.remote.is_empty() {
+        return progress;
+    }
+    let frame = images::frame(ctx);
+    let pictures = Pictures::of(ctx);
+    let mut pictures = pictures.lock().unwrap_or_else(|e| e.into_inner());
+    // A picture of what an Encrypted message opened to is held in memory only (#2413).
+    let opened = app.session.decrypted_authenticated(m.id).is_some();
+    // "Try again": what failed of this message's pictures is forgotten, here and by the host,
+    // and so asked for once more, below.
+    if let Some(at) = app.remote_pictures.retry.iter().position(|id| *id == m.id) {
+        app.remote_pictures.retry.swap_remove(at);
+        let mut again = 0;
+        for url in &doc.remote {
+            if pictures.forget_failure(url) {
+                again += 1;
+                // (Not for what an Encrypted message opened to: the host's cache is not touched.)
+                if let Some(kept) = app.services.picture_cache.as_ref().filter(|_| !opened) {
+                    kept.forget(url);
+                }
+            }
+        }
+        app.remote_pictures.refund(m.id, again);
+    }
+    let state = &mut app.remote_pictures;
+    let out = state.spent(m.id).out();
+    for url in &doc.remote {
+        match pictures.remote(url, frame) {
+            Some(Remote::Ready(_)) => progress.ready += 1,
+            Some(Remote::Failed(_)) => progress.failed += 1,
+            None if state.flying.iter().any(|flight| flight.url == *url) => progress.waiting += 1,
+            None if out => progress.left_out += 1,
+            None => {
+                progress.waiting += 1;
+                if state.waiting.len() < MAX_WAITING && !state.waiting.iter().any(|(_, waiting, _)| waiting == url) {
+                    state.waiting.push((m.id, url.clone(), opened));
+                }
+            }
+        }
+    }
+    if progress.waiting > 0 {
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
+    progress
+}
+
+/// `text`, cut to `max` characters with an ellipsis when it is longer.
+fn short(text: &str, max: usize) -> String {
+    if text.chars().count() > max { text.chars().take(max.saturating_sub(1)).chain(['…']).collect() } else { text.to_string() }
+}
+
+/// The strip a notice above a message is drawn in: a wash of `hue` over whatever the header is
+/// painted on, with an edge of it, in light and dark alike.
+pub(crate) fn notice(hue: Color32, t: &Tokens) -> egui::Frame {
+    let (wash, edge) = t.notice(hue);
+    egui::Frame::NONE.fill(wash).stroke(Stroke::new(1.0, edge)).corner_radius(4.0).inner_margin(egui::Margin { left: 8, right: 8, top: 4, bottom: 4 })
+}
+
+/// The bar above a message that has pictures on the web: that they are not shown and what the
+/// owner can do about it, how downloading them is going, or how many could not be had. One
+/// glance says which: a tinted strip the width of the header, a mark, a few words in bold, the
+/// rest after them.
+pub fn line(app: &mut MailApp, ui: &mut Ui, m: &Message, doc: &Doc, access: Access, progress: Progress, place: Place, t: &Tokens) {
+    if doc.remote.is_empty() {
+        return;
+    }
+    let missing = progress.failed + progress.left_out;
+    let count = |template: &str, n: usize| crate::i18n::fmt(template, &[("n", &n.to_string()), ("total", &progress.total.to_string())]);
+    let (lead, rest, trouble) = match access {
+        Access::Unavailable => {
+            (tl!("Pictures not shown.").to_string(), tl!("This message has pictures on the web. This build can't download them.").to_string(), false)
+        }
+        // (First: nothing the owner remembered or chose changes it.)
+        Access::Blocked if app.session.decrypted_authenticated(m.id) == Some(false) => (
+            tl!("Pictures not downloaded.").to_string(),
+            tl!("This message was sent with an older encryption that can't tell whether it was changed, so someone could have altered it to send what it says to a web address. Its pictures are never downloaded.").to_string(),
+            false,
+        ),
+        Access::Blocked if remembered_unvouched(app, m) => (
+            tl!("Pictures not downloaded.").to_string(),
+            tl!("You always download this sender's pictures, but the mail server didn't confirm that this message came from them, so it is asked first.").to_string(),
+            false,
+        ),
+        Access::Blocked if contact_unvouched(app, m) => (
+            tl!("Pictures not downloaded.").to_string(),
+            tl!("You download pictures from your contacts, but the mail server didn't confirm that this message came from this one, so it is asked first.").to_string(),
+            false,
+        ),
+        Access::Blocked => (
+            tl!("Pictures not downloaded.").to_string(),
+            tl!("They are on the web, and fetching them would tell the sender that you opened this message.").to_string(),
+            false,
+        ),
+        Access::Allowed if progress.waiting > 0 => {
+            (tl!("Downloading pictures…").to_string(), count(tl!("{n} of {total} so far."), progress.ready), false)
+        }
+        Access::Allowed => match missing {
+            0 => return,
+            1 => (tl!("A picture couldn't be downloaded.").to_string(), tl!("Point at it to see why.").to_string(), true),
+            n => (count(tl!("{n} pictures couldn't be downloaded."), n), tl!("Point at one to see why.").to_string(), true),
+        },
+    };
+    let hue = if trouble { t.orange } else { t.blue };
+    notice(hue, t).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
+            let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+            icons::paint(ui.painter(), r.shrink(1.0), if trouble { "highImportance" } else { "info" }, t.text, hue);
+            ui.add(egui::Label::new(egui::RichText::new(lead).font(semibold(11.5)).color(t.text)).wrap());
+            ui.add(egui::Label::new(egui::RichText::new(rest).font(regular(11.5)).color(t.text_dim)).wrap());
+            // What can be done about it: each a few words that stay together, on the next line
+            // when this one is full.
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            let action =
+                |ui: &mut Ui, label: String, tip: &str| ui.add(egui::Link::new(egui::RichText::new(label).font(semibold(11.5)))).on_hover_text(tip);
+            // Nothing is offered for an opened message that can't be trusted not to leak, and the
+            // switches for all mail and for a sender don't reach an opened message at all.
+            let opened = app.session.decrypted_authenticated(m.id);
+            if opened == Some(false) {
+                return;
+            }
+            match access {
+                Access::Blocked => {}
+                // Only what failed can be tried again; what was left out for its number or its weight can't.
+                Access::Allowed if trouble && progress.failed > 0 => {
+                    let again = action(ui, tl!("Try again").to_string(), tl!("Ask once more for the pictures that couldn't be downloaded."));
+                    if place == Place::Pane {
+                        app.hit.add("retryPictures", m.id, again.rect);
+                    }
+                    // (Not for a click the control channel injected, on an opened message: its server could tell.)
+                    if again.clicked() && !(opened.is_some() && app.driven) {
+                        let _ = app.run("ui.retryPictures", json!({"message": m.id}));
+                    }
+                    return;
+                }
+                _ => return,
+            }
+            let download = action(
+                ui,
+                tl!("Download pictures").to_string(),
+                tl!("Show this message's pictures, this once. Whoever sent it can then tell that you opened it."),
+            );
+            if place == Place::Pane {
+                app.hit.add("downloadPictures", m.id, download.rect);
+            }
+            if download.clicked() && !(opened.is_some() && app.driven) {
+                let _ = app.run("ui.downloadPictures", json!({"message": m.id}));
+            }
+            // The switch of File › Options for all mail, from here (#910): it asks first. It does
+            // nothing for Junk E-mail, so it is not offered there.
+            if !in_junk(app, m) && !app.ui.download_pictures && opened.is_none() {
+                let all = action(
+                    ui,
+                    tl!("Download pictures in all mail").to_string(),
+                    tl!("Download pictures in every message without asking, except in Junk E-mail. It asks first; File › Options turns it off again."),
+                );
+                if place == Place::Pane {
+                    app.hit.add("downloadPicturesInAllMail", m.id, all.rect);
+                }
+                if all.clicked() {
+                    let _ = app.run("ui.downloadPicturesAutomatically", json!({"value": true}));
+                }
+            }
+            // Remembering a sender does nothing for what is in Junk E-mail, nor for an opened Encrypted
+            // message, so it is not offered there. Where the server doesn't vouch for the address the option is shown greyed out
+            // with the reason, and the domain's is left out (#1347).
+            let Some(from) = sender(&m.from.email).filter(|_| opened.is_none() && !in_junk(app, m)) else { return };
+            if !vouched(app.session.mailbox.account(m.account), m) {
+                // The bar already says a remembered sender is asked first: nothing more to say.
+                if sender_remembered(&app.ui, &m.from.email) || domain_remembered(&app.ui, &m.from.email) {
+                    return;
+                }
+                let label = crate::i18n::fmt(tl!("Always download pictures from {sender}"), &[("sender", &short(&from, 60))]);
+                let why = crate::i18n::fmt(
+                    tl!("Your mail server didn't confirm that this message came from {sender}, so MailCraft won't remember them: a sender's address can be faked."),
+                    &[("sender", &short(&from, 60))],
+                );
+                // Not registered with `app.hit`: there is nothing to click. Greyed, with a few
+                // words after it that say why without pointing at it, and the whole reason when
+                // either is pointed at (#1386).
+                let shown = |ui: &mut Ui, text: egui::RichText, why: &str| {
+                    ui.add(egui::Label::new(text).sense(Sense::hover()).selectable(false)).on_hover_text(why);
+                };
+                shown(ui, egui::RichText::new(label).font(semibold(11.5)).color(t.text_disabled), &why);
+                shown(ui, egui::RichText::new(tl!("(the server didn't confirm the sender)")).font(regular(11.5)).color(t.text_dim), &why);
+                return;
+            }
+            let label = crate::i18n::fmt(tl!("Always download pictures from {sender}"), &[("sender", &short(&from, 60))]);
+            let always = action(ui, label, tl!("Remembered in the settings; File › Options lists the senders and takes them off again."));
+            if place == Place::Pane {
+                app.hit.add("alwaysDownloadPictures", m.id, always.rect);
+            }
+            if always.clicked() {
+                let _ = app.run("ui.alwaysDownloadPictures", json!({"sender": from}));
+            }
+            let Some(of_sender) = domain(&from) else { return };
+            let label = crate::i18n::fmt(tl!("Always from @{domain}"), &[("domain", &short(&of_sender, 48))]);
+            let everybody = action(
+                ui,
+                label,
+                tl!("Always download pictures from everybody whose address ends this way. Remembered in the settings; File › Options lists the domains and takes them off again."),
+            );
+            if place == Place::Pane {
+                app.hit.add("alwaysDownloadPicturesDomain", m.id, everybody.rect);
+            }
+            if everybody.clicked() {
+                let _ = app.run("ui.alwaysDownloadPictures", json!({"domain": of_sender}));
+            }
+        });
+    });
+}
+
+/// A number of bytes for the owner to read: `340 KB`, `12.4 MB`.
+fn size_label(bytes: u64) -> String {
+    // (In KB at least.)
+    mailcraft_model::size_label_in(crate::i18n::current(), bytes.max(1024))
+}
+
+/// The rows of File › Options: the switch for all mail, the senders and the domains that are
+/// remembered, and what is kept of downloaded pictures on this computer.
+pub fn options(app: &mut MailApp, ui: &mut Ui, t: &Tokens) {
+    let mut all = app.ui.download_pictures;
+    let tip = tl!(
+        "A picture on the web tells its sender that you opened the message, and when. Left off, pictures are downloaded only for the messages, senders and domains you say."
+    );
+    if ui.checkbox(&mut all, tl!("Download pictures in mail automatically")).on_hover_text(tip).changed() {
+        let _ = app.run("ui.downloadPicturesAutomatically", json!({"value": all}));
+    }
+    let mut contacts = app.ui.download_pictures_from_contacts;
+    let tip = tl!(
+        "Pictures in mail from an address in your contacts are downloaded without asking: that address exactly, only when your mail server confirms the message came from that address's domain (it can't confirm the address itself), and never in Junk E-mail. Each such sender's server learns that you opened the message, when, and from which internet address. A contact an agent made or gave an address to doesn't count until you edit it."
+    );
+    if ui
+        .add_enabled(!all, egui::Checkbox::new(&mut contacts, tl!("Download pictures in mail from people in my contacts")))
+        .on_hover_text(tip)
+        .changed()
+    {
+        let _ = app.run("ui.downloadPicturesFromContacts", json!({"value": contacts}));
+    }
+    if app.services.pictures.is_none() {
+        let what = if app.services.jmap_pictures.is_some() {
+            tl!("This build shows pictures only in an account whose server downloads them: in others they stay placeholders.")
+        } else {
+            tl!("This build can't download pictures: they stay placeholders.")
+        };
+        ui.label(egui::RichText::new(what).color(t.text_dim));
+    }
+    let senders: Vec<String> = app.ui.picture_senders.iter().take(MAX_SENDERS).map(|s| s.chars().take(MAX_SENDER_LEN).collect()).collect();
+    let domains: Vec<String> = app.ui.picture_domains.iter().take(MAX_DOMAINS).filter_map(|d| domain(d)).collect();
+    if senders.is_empty() && domains.is_empty() {
+        let none = tl!("No senders are remembered. \"Always download pictures from\" above a message adds its sender or its sender's domain here.");
+        ui.label(egui::RichText::new(none).color(t.text_dim));
+    } else {
+        remembered(app, ui, senders, domains);
+    }
+    // What the host keeps of them between runs, when it keeps anything.
+    let Some((count, bytes)) = app.services.picture_cache.as_ref().map(|kept| kept.usage()) else { return };
+    let mut keep = app.ui.keep_pictures;
+    let tip = tl!(
+        "With this off, nothing about pictures from the web is written to this computer's disk. They are held in memory only while MailCraft runs, and dropped when the window is hidden or you clear pictures. A picture is then downloaded again when it is next needed, so its server may see more openings. Pictures already kept stay until you clear them."
+    );
+    if ui.checkbox(&mut keep, tl!("Keep downloaded pictures on this computer")).on_hover_text(tip).changed() {
+        let _ = app.run("ui.keepPictures", json!({"value": keep}));
+    }
+    if !keep {
+        ui.label(
+            egui::RichText::new(tl!(
+                "Off: pictures are kept in memory only, and downloaded again when next needed, so their server may see more openings."
+            ))
+            .color(t.text_dim),
+        );
+    }
+    ui.horizontal(|ui| {
+        let kept = match count {
+            0 => tl!("No downloaded pictures are kept on this computer.").to_string(),
+            n => crate::i18n::fmt(
+                &tln!(n, "{n} downloaded picture is kept on this computer ({size}).", "{n} downloaded pictures are kept on this computer ({size})."),
+                &[("size", &size_label(bytes))],
+            ),
+        };
+        let tip = tl!(
+            "A picture you asked for is kept for a month, so that reading the message again doesn't ask its sender's server again. Nothing kept is ever run, and it is checked like a new download before it is shown."
+        );
+        ui.label(kept).on_hover_text(tip);
+        if ui.add_enabled(count > 0, egui::Button::new(tl!("Clear")).small()).on_hover_text(tl!("Forget the pictures that are kept; they are downloaded again when you ask.")).clicked() {
+            let _ = app.run("ui.clearPictureCache", json!({}));
+        }
+    });
+}
+
+/// How many remembered senders and domains File › Options shows at a time.
+const PAGE: usize = 20;
+
+/// The remembered senders, then the domains, under a heading that folds them away, a page at a
+/// time: a long list doesn't push the rest of File › Options out of sight. It starts folded
+/// when it is longer than a page.
+fn remembered(app: &mut MailApp, ui: &mut Ui, senders: Vec<String>, domains: Vec<String>) {
+    let total = senders.len().saturating_add(domains.len());
+    let heading = crate::i18n::fmt(tl!("Pictures are always downloaded from ({n}):"), &[("n", &total.to_string())]);
+    egui::CollapsingHeader::new(heading).id_salt("pictureSenders").default_open(total <= PAGE).show(ui, |ui| {
+        let pages = total.div_ceil(PAGE).max(1);
+        let id = egui::Id::unique("pictureSendersPage");
+        // (A removal can leave the page it was on empty.)
+        let mut page = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0).min(pages - 1);
+        let rows = senders.into_iter().map(|s| (false, s)).chain(domains.into_iter().map(|d| (true, d)));
+        for (is_domain, name) in rows.skip(page.saturating_mul(PAGE)).take(PAGE) {
+            let (label, tip, remove) = if is_domain {
+                let everybody = crate::i18n::fmt(tl!("everybody at @{domain}"), &[("domain", &name)]);
+                (everybody, tl!("Ask before downloading pictures from this domain's senders again"), json!({"domain": name, "value": false}))
+            } else {
+                (name.clone(), tl!("Ask before downloading this sender's pictures again"), json!({"sender": name, "value": false}))
+            };
+            ui.horizontal(|ui| {
+                if ui.small_button(tl!("Remove")).on_hover_text(tip).clicked() {
+                    let _ = app.run("ui.alwaysDownloadPictures", remove);
+                }
+                ui.add(egui::Label::new(label).truncate());
+            });
+        }
+        if pages > 1 {
+            // Under each other when the page is too narrow for them side by side.
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(page > 0, egui::Button::new(tl!("Previous")).small()).clicked() {
+                    page = page.saturating_sub(1);
+                }
+                let at = crate::i18n::fmt(tl!("Page {page} of {pages}"), &[("page", &(page + 1).to_string()), ("pages", &pages.to_string())]);
+                ui.label(at);
+                if ui.add_enabled(page + 1 < pages, egui::Button::new(tl!("Next")).small()).clicked() {
+                    page += 1;
+                }
+            });
+        }
+        ui.data_mut(|d| d.insert_temp(id, page));
+    });
+}
+
+/// The message a command is about: the one it names, else the one being read.
+fn subject(app: &MailApp, p: &Value) -> Result<Arc<Message>, String> {
+    let id = match p.get("message") {
+        None | Some(Value::Null) => app.session.reading().ok_or_else(|| tl!("Select a message first").to_string())?,
+        Some(id) => id.as_u64().ok_or_else(|| "`message` is a message's id".to_string())?,
+    };
+    app.session.mailbox.messages.get(&id).cloned().ok_or_else(|| format!("no message with id {id}"))
+}
+
+/// The window commands that are about pictures (`UI_COMMANDS` lists them).
+pub(crate) fn ui_command(app: &mut MailApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    Some(match id {
+        "ui.downloadPictures" => download(app, p),
+        "ui.alwaysDownloadPictures" => always(app, p),
+        "ui.downloadPicturesAutomatically" => {
+            let on = p.get("value").and_then(Value::as_bool).unwrap_or(!app.ui.download_pictures);
+            app.ui.download_pictures = on;
+            Ok(json!({"value": on}))
+        }
+        "ui.keepPictures" => {
+            let on = p.get("value").and_then(Value::as_bool).unwrap_or(!app.ui.keep_pictures);
+            app.ui.keep_pictures = on;
+            // The host is told now, not at the next frame: a download started in between obeys it.
+            tell_host_keeping(&app.services, &app.ui);
+            Ok(json!({"value": on}))
+        }
+        "ui.downloadPicturesFromContacts" => {
+            let on = p.get("value").and_then(Value::as_bool).unwrap_or(!app.ui.download_pictures_from_contacts);
+            app.ui.download_pictures_from_contacts = on;
+            Ok(json!({"value": on}))
+        }
+        "ui.retryPictures" => retry(app, p),
+        "ui.clearPictureCache" => clear(app),
+        // The other commands of a message that is being read: its selected text, and the
+        // meeting it carries.
+        _ => {
+            return super::select::ui_command(app, id, p)
+                .or_else(|| super::invitation::ui_command(app, id, p))
+                .or_else(|| super::unsubscribe::ui_command(app, id, p));
+        }
+    })
+}
+
+/// "Download pictures": this message's, from now until the program closes.
+fn download(app: &mut MailApp, p: &Value) -> Result<Value, String> {
+    let m = subject(app, p)?;
+    if !available(app, &m) {
+        return Err(tl!("This build can't download pictures").to_string());
+    }
+    if app.session.decrypted_authenticated(m.id) == Some(false) {
+        return Err(tl!("This message was encrypted in a way that can't tell whether it was changed: its pictures are never downloaded").to_string());
+    }
+    let mark = mark(&m);
+    let asked = &mut app.remote_pictures.asked;
+    if !asked.contains(&mark) {
+        if asked.len() >= MAX_ASKED {
+            asked.pop_front();
+        }
+        asked.push_back(mark);
+    }
+    Ok(json!({"message": m.id}))
+}
+
+/// "Try again": the pictures of this message that couldn't be downloaded are asked for once more.
+fn retry(app: &mut MailApp, p: &Value) -> Result<Value, String> {
+    let m = subject(app, p)?;
+    if !available(app, &m) {
+        return Err(tl!("This build can't download pictures").to_string());
+    }
+    let waiting = &mut app.remote_pictures.retry;
+    if !waiting.contains(&m.id) {
+        if waiting.len() >= MAX_RETRIES {
+            waiting.remove(0);
+        }
+        waiting.push(m.id);
+    }
+    Ok(json!({"message": m.id}))
+}
+
+/// "Clear": what is kept of downloaded pictures goes, on disk and in memory.
+fn clear(app: &mut MailApp) -> Result<Value, String> {
+    let on_disk = match &app.services.picture_cache {
+        Some(kept) => {
+            let (count, _) = kept.usage();
+            kept.clear()?;
+            count
+        }
+        None => 0,
+    };
+    app.remote_pictures.forget_all = true;
+    app.sender_images = Default::default();
+    Ok(json!({"cleared": on_disk}))
+}
+
+/// "Always download pictures from": remember a sender or a domain, or forget one.
+fn always(app: &mut MailApp, p: &Value) -> Result<Value, String> {
+    let on = p.get("value").and_then(Value::as_bool).unwrap_or(true);
+    if let Some(named) = p.get("domain").filter(|named| !named.is_null()) {
+        let named = named.as_str().ok_or_else(|| "`domain` is what follows the @ of an address".to_string())?;
+        let Some(name) = domain(named) else { return Err(tl!("That is not a domain").to_string()) };
+        let kept = &mut app.ui.picture_domains;
+        kept.retain(|other| domain(other).is_some_and(|other| other != name));
+        kept.truncate(MAX_DOMAINS);
+        if on {
+            if kept.len() >= MAX_DOMAINS {
+                return Err(tl!("The list of domains is full: remove some in File › Options").to_string());
+            }
+            kept.push(name.clone());
+        }
+        return Ok(json!({"domain": name, "value": on, "domains": kept.len()}));
+    }
+    let named = match p.get("sender") {
+        None | Some(Value::Null) => subject(app, p)?.from.email.clone(),
+        Some(text) => text.as_str().ok_or_else(|| "`sender` is an address".to_string())?.to_string(),
+    };
+    let Some(address) = sender(&named) else {
+        // An entry from before addresses were kept in ASCII only can still be taken off.
+        let old = named.trim();
+        if !on && !old.is_empty() && old.len() <= MAX_SENDER_LEN {
+            app.ui.picture_senders.retain(|other| other.trim().to_lowercase() != old.to_lowercase());
+            return Ok(json!({"sender": old, "value": false, "senders": app.ui.picture_senders.len()}));
+        }
+        return Err(tl!("That is not a sender's address").to_string());
+    };
+    let kept = &mut app.ui.picture_senders;
+    kept.retain(|other| !other.trim().eq_ignore_ascii_case(&address));
+    kept.truncate(MAX_SENDERS);
+    if on {
+        if kept.len() >= MAX_SENDERS {
+            return Err(tl!("The list of senders is full: remove some in File › Options").to_string());
+        }
+        kept.push(address.clone());
+    }
+    Ok(json!({"sender": address, "value": on, "senders": kept.len()}))
+}

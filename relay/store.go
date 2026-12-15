@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: MIT
+package main
+
+import (
+	"context"
+	"crypto/cipher"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"io"
+	_ "modernc.org/sqlite"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"unicode/utf8"
+)
+
+// The browser's native mailbox format includes the outbox, labels, contacts,
+// calendar and attachments. Keep the whole revision atomic and opaque to Go.
+type storage struct {
+	inbox    lastScan
+	db       *sql.DB
+	box      cipher.AEAD
+	pageMu   sync.Mutex
+	lastView *pageView
+}
+
+func openStorage(path string, master []byte) (*storage, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return nil, err
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err = file.Close(); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	_, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
+    CREATE TABLE IF NOT EXISTS documents(name TEXT PRIMARY KEY, rev TEXT NOT NULL, content BLOB NOT NULL, saved INTEGER NOT NULL);`)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	s, err := protect(db, master)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+func (s *storage) readDoc(ctx context.Context, tx *sql.Tx, key string) (string, []byte, error) {
+	var rev string
+	var body []byte
+	err := tx.QueryRowContext(ctx, "SELECT rev,content FROM documents WHERE name=?", key).Scan(&rev, &body)
+	if err == sql.ErrNoRows {
+		return `"empty"`, nil, nil
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	plain, err := s.unseal("doc/"+key+"/"+rev, body)
+	return rev, plain, err
+}
+
+// PATCH retains the specified number of bytes from each end of the base.
+// A stale client cannot overwrite another device, even after a relay restart.
+func (s *storage) serve(w http.ResponseWriter, r *http.Request, key string) {
+	bad := func(code int) { http.Error(w, http.StatusText(code), code) }
+	maxBytes := int64(64 << 20)
+	switch key {
+	case "mailbox":
+	case "preferences":
+		maxBytes = 2 << 20
+	default:
+		bad(404)
+		return
+	}
+	page := -1
+	if values := r.Header.Values("X-Inbox-Page"); len(values) != 0 {
+		n, err := strconv.ParseUint(values[0], 10, 31)
+		if err != nil || len(values) != 1 || key != "mailbox" {
+			bad(400)
+			return
+		}
+		page = int(n)
+		w.Header().Set("X-Inbox-Page", strconv.Itoa(page))
+	}
+	var change []byte
+	var pre, post int
+	var err error
+	if r.Method == "PATCH" {
+		if r.Header.Get("Content-Type") != "application/octet-stream" {
+			bad(415)
+			return
+		}
+		if r.Header.Get("If-Match") == "" {
+			bad(428)
+			return
+		}
+		pre, err = strconv.Atoi(r.Header.Get("X-Prefix"))
+		if err != nil || pre < 0 {
+			bad(400)
+			return
+		}
+		post, err = strconv.Atoi(r.Header.Get("X-Suffix"))
+		if err != nil || post < 0 {
+			bad(400)
+			return
+		}
+		if page >= 0 && (pre != 0 || post != 0) {
+			bad(400)
+			return
+		}
+		change, err = io.ReadAll(http.MaxBytesReader(w, r.Body, maxBytes))
+		if err != nil {
+			bad(413)
+			return
+		}
+	} else if r.Method != "GET" {
+		bad(405)
+		return
+	}
+	if key == "mailbox" {
+		s.pageMu.Lock()
+		defer s.pageMu.Unlock()
+	}
+	ctx := r.Context()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		bad(503)
+		return
+	}
+	defer tx.Rollback()
+	rev, base, err := s.readDoc(ctx, tx, key)
+	if err != nil {
+		bad(503)
+		return
+	}
+	var view *pageView
+	if page >= 0 {
+		view, err = project(base, rev, page)
+		if err != nil {
+			bad(422)
+			return
+		}
+		w.Header().Set("X-Inbox-Total", strconv.Itoa(view.total))
+		if r.Method == "PATCH" && s.lastView != nil && s.lastView.page == page && s.lastView.rev == rev && r.Header.Get("If-Match") == s.lastView.tag {
+			// The page may have shifted after a local move, insertion, or deletion.
+			// Only IDs present in the submitted snapshot are eligible to be removed.
+			view.tag = s.lastView.tag
+			view.visible = s.lastView.visible
+		}
+		rev = view.tag
+		base = view.body
+	}
+	w.Header().Set("ETag", rev)
+	if r.Method == "GET" {
+		_ = tx.Rollback()
+		if r.Header.Get("If-None-Match") == rev {
+			w.WriteHeader(304)
+			return
+		}
+		if base == nil {
+			w.WriteHeader(204)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(base)
+		return
+	}
+	if r.Header.Get("If-Match") != rev {
+		bad(412)
+		return
+	}
+	if pre > len(base) || post > len(base)-pre || int64(len(change))+int64(pre)+int64(post) > maxBytes {
+		bad(400)
+		return
+	}
+	next := make([]byte, 0, pre+len(change)+post)
+	next = append(next, base[:pre]...)
+	next = append(next, change...)
+	next = append(next, base[len(base)-post:]...)
+	if !utf8.Valid(next) || !json.Valid(next) || len(next) == 0 || next[0] != '{' {
+		bad(422)
+		return
+	}
+	var saved *pageView
+	if page >= 0 {
+		saved, next, err = view.merge(next)
+		if err != nil {
+			bad(412)
+			return
+		}
+		if int64(len(next)) > maxBytes {
+			bad(413)
+			return
+		}
+	}
+	newRev := fmt.Sprintf(`"%x"`, sha256.Sum256(next))
+	_, err = tx.ExecContext(ctx, `INSERT INTO documents(name,rev,content,saved) VALUES(?,?,?,unixepoch())
+       ON CONFLICT(name) DO UPDATE SET rev=excluded.rev,content=excluded.content,saved=excluded.saved`, key, newRev, s.seal("doc/"+key+"/"+newRev, next))
+	if err != nil || tx.Commit() != nil {
+		bad(503)
+		return
+	}
+	if key == "mailbox" {
+		s.lastView = saved
+		if saved != nil {
+			w.Header().Set("X-Inbox-Total", strconv.Itoa(saved.total))
+			newRev = saved.tag
+		}
+	}
+	w.Header().Set("ETag", newRev)
+	w.WriteHeader(204)
+}

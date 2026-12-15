@@ -1,0 +1,26 @@
+# Text is kept with LF line ends in the repository. What a shell or a packaging tool reads keeps
+# them in every checkout too (a script with CRLF line ends doesn't run).
+* text=auto
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.desktop text eol=lf
+*.xml text eol=lf
+*.in text eol=lf
+*.py text eol=lf
+*.plist text eol=lf
+*.png binary
+*.ico binary
+*.icns binary
+*.ttf binary
+*.po text eol=lf
+*.pot text eol=lf
+# The spelling dictionaries are embedded with include_str! and shipped unmodified, byte for byte.
+*.dic text eol=lf
+*.aff text eol=lf
+assets/dictionaries/** text eol=lf
+# Messages that are test vectors are kept byte for byte: a Digital signature covers their CRLF line ends.
+crates/smime/testdata/** binary
+fuzz/seeds/smime/** binary
+# The ACVP vectors are checked against a SHA-384, so every checkout keeps their bytes.
+crates/keylock/testdata/acvp/*.json binary

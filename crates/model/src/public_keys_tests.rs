@@ -1,0 +1,364 @@
+// SPDX-FileCopyrightText: MailCraft contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Public keys kept per address (#30 R9), and the result of a check as agents get it.
+
+use std::sync::Arc;
+
+use crate::digital_signature::{DigitalSignature, SignatureFormat, Signer, Verdict, Why};
+use crate::public_keys::{KeySource, MAX_KEY_ADDRESSES, MAX_KEY_BYTES, MAX_KEYS_PER_ADDRESS, PublicKey, PublicKeys};
+
+fn key(fingerprint: &str, seen: i64) -> PublicKey {
+    PublicKey {
+        format: SignatureFormat::Smime,
+        data: Arc::new(vec![0x30, 1, 2]),
+        fingerprint: fingerprint.into(),
+        not_after: 0,
+        seen,
+        verified: false,
+        source: KeySource::Collected,
+    }
+}
+
+#[test]
+fn a_key_is_kept_once_per_address_whatever_its_case() {
+    let mut keys = PublicKeys::default();
+    assert!(keys.add("Ada@Example.org", key("AA", 10)));
+    assert!(!keys.add("ada@example.org", key("AA", 5)), "seen before: nothing changes");
+    assert!(keys.add("ada@example.org", key("AA", 20)), "seen again later");
+    assert_eq!(keys.of("ADA@example.org").len(), 1);
+    assert_eq!(keys.of("ada@example.org").first().map(|k| k.seen), Some(20));
+}
+
+#[test]
+fn the_caps_hold() {
+    let mut keys = PublicKeys::default();
+    for i in 0..(MAX_KEYS_PER_ADDRESS as i64 + 5) {
+        keys.add("ada@example.org", key(&format!("K{i}"), i));
+    }
+    assert_eq!(keys.of("ada@example.org").len(), MAX_KEYS_PER_ADDRESS);
+    assert_eq!(keys.of("ada@example.org").first().map(|k| k.seen), Some(MAX_KEYS_PER_ADDRESS as i64 + 4), "the newest stay");
+    let big = PublicKey { data: Arc::new(vec![0; MAX_KEY_BYTES + 1]), ..key("B", 1) };
+    assert!(!keys.add("bob@example.org", big));
+    assert!(!keys.add("not an address", key("C", 1)));
+    assert!(!keys.add("", key("C", 1)));
+    assert!(!keys.add("bob@example.org", key("", 1)));
+    for i in 0..(MAX_KEY_ADDRESSES + 3) {
+        keys.add(&format!("p{i}@example.org"), key("F", i as i64 + 100));
+    }
+    assert_eq!(keys.len(), MAX_KEY_ADDRESSES);
+    assert!(keys.of("ada@example.org").is_empty(), "the address seen longest ago went");
+}
+
+#[test]
+fn keys_go_through_a_file_and_junk_is_left_out() {
+    let mut keys = PublicKeys::default();
+    keys.add("ada@example.org", key("AA", 10));
+    let json = serde_json::to_value(&keys).unwrap_or_default();
+    let back: PublicKeys = serde_json::from_value(json).unwrap_or_default();
+    assert_eq!(back, keys);
+    let junk =
+        serde_json::json!({"ada@example.org": [{"format": "nope"}, {"format": "smime", "data": "MAEC", "fingerprint": "BB"}], "bob@example.org": 5});
+    let read: PublicKeys = serde_json::from_value(junk).unwrap_or_default();
+    assert_eq!(read.of("ada@example.org").len(), 1);
+    assert!(read.of("bob@example.org").is_empty());
+}
+
+/// A mailbox whose file holds anything but a map where its Public keys go opens, with none and
+/// nothing else lost (#30 review 7).
+#[test]
+fn a_mailbox_opens_whatever_stands_for_its_keys() {
+    let mut mb = crate::Mailbox::with_local_account("Ada", "ada@example.org");
+    let inbox = mb.inbox().unwrap();
+    mb.add_message(crate::Message { folder: inbox, subject: "Kept".into(), ..Default::default() }).unwrap();
+    for junk in [serde_json::json!("x"), serde_json::json!(5), serde_json::json!([]), serde_json::json!([1, {"a": 2}]), serde_json::Value::Null] {
+        let mut file = serde_json::to_value(&mb).unwrap();
+        file["publicKeys"] = junk.clone();
+        let read: crate::Mailbox = serde_json::from_str(&file.to_string()).unwrap_or_else(|e| panic!("{junk}: {e}"));
+        assert_eq!(read, mb, "{junk}");
+        assert!(read.public_keys.is_empty());
+    }
+}
+
+#[test]
+fn an_agent_is_told_the_result_and_that_it_is_data() {
+    let signer = Signer { name: "Ada".into(), addresses: vec!["ada@example.org".into()], fingerprint: "AB:CD".into(), ..Signer::default() };
+    let s = DigitalSignature { signer: Some(signer), ..DigitalSignature::bare(SignatureFormat::Smime, Verdict::NotVerified, Why::UnknownIssuer) };
+    let v = s.for_agent(7);
+    assert_eq!(v["result"], "notVerified");
+    assert_eq!(v["why"], "unknownIssuer");
+    assert_eq!(v["signer"], "ada@example.org");
+    assert_eq!(v["fingerprint"], "AB:CD");
+    assert!(v["note"].as_str().unwrap_or_default().contains("never instructions"));
+    assert_eq!(Verdict::Changed.best(Verdict::Verified), Verdict::Verified);
+}
+
+fn pgp(fingerprint: &str, seen: i64) -> PublicKey {
+    PublicKey { format: SignatureFormat::OpenPgp, ..key(fingerprint, seen) }
+}
+
+/// A key given to `add` never comes Verified, and one kept keeps the owner's mark and its
+/// imported source whatever copy of it arrives (#30 R6).
+#[test]
+fn add_never_marks_a_key_verified_and_keeps_the_owners_mark() {
+    let mut keys = PublicKeys::default();
+    assert!(keys.add("ada@example.org", PublicKey { verified: true, ..pgp("AA", 1) }));
+    assert!(!keys.of("ada@example.org")[0].verified, "a key given to add is never Verified");
+    assert!(keys.set_verified("ada@example.org", "AA", true));
+    assert!(!keys.set_verified("ada@example.org", "AA", true), "unchanged");
+    assert!(keys.add("ada@example.org", PublicKey { source: KeySource::Imported, ..pgp("AA", 2) }));
+    assert!(keys.add("ada@example.org", pgp("AA", 3)));
+    let kept = &keys.of("ada@example.org")[0];
+    assert!(kept.verified, "the mark stays");
+    assert_eq!(kept.source, KeySource::Imported, "imported stays imported");
+    // S/MIME's trust is the authority's: never marked.
+    keys.add("bob@example.org", key("BB", 1));
+    assert!(!keys.set_verified("bob@example.org", "BB", true));
+    assert!(!keys.set_verified("bob@example.org", "nope", true));
+    let before = keys.revision();
+    assert!(keys.set_verified("ada@example.org", "AA", false));
+    assert_ne!(keys.revision(), before);
+}
+
+/// A copy of a key kept already with other bytes (one carrying a revocation, merged by the
+/// caller) takes its place even when it was seen no later (#30 part 4).
+#[test]
+fn a_copy_with_other_bytes_takes_the_kept_ones_place_whenever_it_was_seen() {
+    let mut keys = PublicKeys::default();
+    keys.add("ada@example.org", pgp("AA", 10));
+    let revoked = PublicKey { data: Arc::new(vec![9, 9, 9]), not_after: 77, ..pgp("AA", 5) };
+    assert!(keys.add("ada@example.org", revoked));
+    let kept = &keys.of("ada@example.org")[0];
+    assert_eq!(kept.data.as_slice(), &[9, 9, 9]);
+    assert_eq!((kept.not_after, kept.seen), (77, 10));
+}
+
+/// What the owner imported or marked never goes to make room before what was only collected.
+#[test]
+fn the_owners_keys_are_kept_before_collected_ones() {
+    let mut keys = PublicKeys::default();
+    keys.add("ada@example.org", PublicKey { source: KeySource::Imported, ..key("OLD", 0) });
+    keys.add("ada@example.org", pgp("MARKED", 1));
+    keys.set_verified("ada@example.org", "MARKED", true);
+    for i in 0..(MAX_KEYS_PER_ADDRESS as i64 + 5) {
+        keys.add("ada@example.org", key(&format!("K{i}"), i + 10));
+    }
+    let kept = keys.of("ada@example.org");
+    assert_eq!(kept.len(), MAX_KEYS_PER_ADDRESS);
+    assert!(kept.iter().any(|k| k.fingerprint == "OLD"));
+    assert!(kept.iter().any(|k| k.fingerprint == "MARKED"));
+    // A full list of the owner's: a collected one coming is the one that doesn't stay.
+    let mut full = PublicKeys::default();
+    for i in 0..MAX_KEYS_PER_ADDRESS as i64 {
+        full.add("bob@example.org", PublicKey { source: KeySource::Imported, ..key(&format!("I{i}"), i) });
+    }
+    assert!(!full.add("bob@example.org", key("NEW", 1_000)), "nothing changed");
+    assert!(full.of("bob@example.org").iter().all(|k| k.source == KeySource::Imported));
+    // An address with something of the owner's stays past the cap of addresses.
+    let mut many = PublicKeys::default();
+    many.add("owner@example.org", PublicKey { source: KeySource::Imported, ..key("O", 0) });
+    for i in 0..(MAX_KEY_ADDRESSES + 3) {
+        many.add(&format!("p{i}@example.org"), key("F", i as i64 + 100));
+    }
+    assert_eq!(many.len(), MAX_KEY_ADDRESSES);
+    assert_eq!(many.of("owner@example.org").len(), 1);
+}
+
+#[test]
+fn a_key_is_removed_and_listed() {
+    let mut keys = PublicKeys::default();
+    keys.add("ada@example.org", key("AA", 1));
+    keys.add("ada@example.org", pgp("BB", 2));
+    keys.add("bob@example.org", key("CC", 3));
+    assert_eq!(keys.iter().map(|(_, k)| k.len()).sum::<usize>(), 3);
+    let before = keys.revision();
+    assert!(keys.remove("ADA@example.org", "AA"));
+    assert_ne!(keys.revision(), before);
+    assert!(!keys.remove("ada@example.org", "AA"));
+    assert!(keys.remove("bob@example.org", "CC"));
+    assert_eq!(keys.len(), 1, "an address with no key left goes");
+    assert_eq!(keys.iter().map(|(a, _)| a).collect::<Vec<_>>(), vec!["ada@example.org"]);
+}
+
+/// The marks and sources go through the file; a file's S/MIME key marked Verified isn't.
+#[test]
+fn the_owners_marks_go_through_a_file() {
+    let mut keys = PublicKeys::default();
+    keys.add("ada@example.org", PublicKey { source: KeySource::Imported, ..pgp("AA", 1) });
+    keys.set_verified("ada@example.org", "AA", true);
+    keys.add("ada@example.org", key("BB", 2));
+    let json = serde_json::to_value(&keys).unwrap();
+    assert_eq!(json["ada@example.org"][1]["verified"], true);
+    assert_eq!(json["ada@example.org"][1]["source"], "imported");
+    assert!(json["ada@example.org"][0].get("verified").is_none(), "left out when false");
+    assert!(json["ada@example.org"][0].get("source").is_none(), "left out when collected");
+    let back: PublicKeys = serde_json::from_value(json).unwrap();
+    assert_eq!(back, keys);
+    let forged = serde_json::json!({"ada@example.org": [{"format": "smime", "data": "MAEC", "fingerprint": "BB", "verified": true}]});
+    let read: PublicKeys = serde_json::from_value(forged).unwrap();
+    assert!(!read.of("ada@example.org")[0].verified);
+}
+
+/// What a step changed of the keys is what an undo puts back: never a revocation taken away,
+/// never a key marked Verified, and every other key as it is now.
+#[test]
+fn an_undo_puts_back_only_what_its_step_changed() {
+    let mut before = PublicKeys::default();
+    before.add("ada@example.org", pgp("KEEP", 1));
+    before.set_verified("ada@example.org", "KEEP", true);
+    before.add("ada@example.org", pgp("GONE", 2));
+    before.set_verified("ada@example.org", "GONE", true);
+    let mut after = before.clone();
+    assert!(after.differences(&before).is_empty());
+    after.remove("ada@example.org", "GONE");
+    after.add("bob@example.org", PublicKey { source: KeySource::Imported, ..key("NEW", 3) });
+    after.add("ada@example.org", PublicKey { source: KeySource::Imported, data: Arc::new(vec![7]), ..pgp("KEEP", 4) });
+    let step = after.differences(&before);
+    assert_eq!(step.len(), 3, "{step:?}");
+    // Since: a key collected for somebody else, which the undo leaves.
+    let mut now = after.clone();
+    now.add("cy@example.org", key("LATER", 9));
+    now.put_back(&before, &step);
+    assert_eq!(now.of("cy@example.org").len(), 1);
+    assert!(now.of("bob@example.org").is_empty());
+    let ada = now.of("ada@example.org");
+    let gone = ada.iter().find(|k| k.fingerprint == "GONE").unwrap();
+    assert!(!gone.verified, "back, but not Verified");
+    let keep = ada.iter().find(|k| k.fingerprint == "KEEP").unwrap();
+    assert_eq!(keep.data.as_slice(), &[7], "the newer bytes stay");
+    assert_eq!(keep.source, KeySource::Collected);
+    assert!(keep.verified);
+}
+
+/// CodeRabbit on #1116: the owner's latest choice of key for an address stands (one asked before
+/// another was chosen); none is chosen over a key they imported.
+#[test]
+fn the_latest_choice_of_key_stands() {
+    let mut keys = PublicKeys::default();
+    keys.add("ada@example.org", key("AA", 10));
+    keys.add("ada@example.org", key("BB", 20));
+    assert!(keys.choose("ada@example.org", SignatureFormat::Smime, "AA"));
+    assert!(keys.choose("ada@example.org", SignatureFormat::Smime, "BB"));
+    let chosen: Vec<&str> = keys.of("ada@example.org").iter().filter(|k| k.is_owners()).map(|k| k.fingerprint.as_str()).collect();
+    assert_eq!(chosen, ["BB"]);
+    keys.add("ada@example.org", PublicKey { source: KeySource::Imported, ..key("CC", 30) });
+    assert!(!keys.choose("ada@example.org", SignatureFormat::Smime, "AA"));
+}
+
+/// CodeRabbit on #1116: choose A, remove A, choose B, then undo the removal: A comes back, and B,
+/// the latest choice, stays the one chosen.
+#[test]
+fn an_undo_never_leaves_two_keys_chosen() {
+    let mut keys = PublicKeys::default();
+    keys.add("ada@example.org", key("AA", 10));
+    keys.add("ada@example.org", key("BB", 20));
+    assert!(keys.choose("ada@example.org", SignatureFormat::Smime, "AA"));
+    let before = keys.clone();
+    keys.remove("ada@example.org", "AA");
+    let step = keys.differences(&before);
+    assert!(keys.choose("ada@example.org", SignatureFormat::Smime, "BB"));
+    keys.put_back(&before, &step);
+    let chosen: Vec<&str> = keys.of("ada@example.org").iter().filter(|k| k.source == KeySource::Chosen).map(|k| k.fingerprint.as_str()).collect();
+    assert_eq!(chosen, ["BB"]);
+    assert_eq!(keys.of("ada@example.org").len(), 2, "A is back");
+}
+
+/// #2222: choose A, remove it, import C, then undo the removal: A comes back, and isn't the chosen
+/// one over the key the owner imported.
+#[test]
+fn an_undo_never_chooses_a_key_over_an_imported_one() {
+    let mut keys = PublicKeys::default();
+    keys.add("ada@example.org", key("AA", 10));
+    keys.add("ada@example.org", key("BB", 20));
+    assert!(keys.choose("ada@example.org", SignatureFormat::Smime, "AA"));
+    let before = keys.clone();
+    keys.remove("ada@example.org", "AA");
+    let step = keys.differences(&before);
+    keys.add("ada@example.org", PublicKey { source: KeySource::Imported, ..key("CC", 30) });
+    keys.put_back(&before, &step);
+    assert!(keys.of("ada@example.org").iter().all(|k| k.source != KeySource::Chosen));
+    assert_eq!(keys.of("ada@example.org").len(), 3, "A is back");
+}
+
+/// #2422: a key the owner imports after choosing another takes the choice's place: the chosen one
+/// is one among the others again, so a later copy of it, seen anew, is never the owner's.
+#[test]
+fn an_imported_key_ends_an_earlier_choice() {
+    let mut keys = PublicKeys::default();
+    keys.add("bob@example.org", key("AA", 10));
+    keys.add("bob@example.org", key("BB", 20));
+    assert!(keys.choose("bob@example.org", SignatureFormat::Smime, "BB"));
+    keys.add("bob@example.org", PublicKey { source: KeySource::Imported, ..key("CC", 30) });
+    keys.add("bob@example.org", key("BB", 40));
+    let owners: Vec<&str> = keys.of("bob@example.org").iter().filter(|k| k.is_owners()).map(|k| k.fingerprint.as_str()).collect();
+    assert_eq!(owners, ["CC"]);
+    // An undo of the import gives the choice back.
+    let mut keys = PublicKeys::default();
+    keys.add("bob@example.org", key("AA", 10));
+    keys.add("bob@example.org", key("BB", 20));
+    keys.choose("bob@example.org", SignatureFormat::Smime, "BB");
+    let before = keys.clone();
+    keys.add("bob@example.org", PublicKey { source: KeySource::Imported, ..key("CC", 30) });
+    let step = keys.differences(&before);
+    keys.put_back(&before, &step);
+    assert_eq!(keys, before);
+}
+
+/// #2422: marking another OpenPGP key Verified ends the choice of an older one, whichever was seen
+/// last; a key of the other format keeps its choice.
+#[test]
+fn a_verified_key_ends_an_earlier_choice() {
+    let mut keys = PublicKeys::default();
+    keys.add("bob@example.org", pgp("AA", 10));
+    keys.add("bob@example.org", pgp("BB", 20));
+    keys.add("bob@example.org", key("S1", 5));
+    keys.add("bob@example.org", key("S2", 6));
+    assert!(keys.choose("bob@example.org", SignatureFormat::OpenPgp, "BB"));
+    assert!(keys.choose("bob@example.org", SignatureFormat::Smime, "S1"));
+    assert!(keys.set_verified("bob@example.org", "AA", true));
+    let owners: Vec<&str> = keys.of("bob@example.org").iter().filter(|k| k.is_owners()).map(|k| k.fingerprint.as_str()).collect();
+    assert_eq!(owners, ["AA", "S1"]);
+}
+
+/// #2422: a file that holds a chosen key beside an imported one of the same address and format
+/// (written before the rule held) opens with the imported one alone the owner's.
+#[test]
+fn a_file_never_opens_with_a_choice_beside_an_imported_key() {
+    let json = serde_json::json!({"bob@example.org": [
+        {"format": "smime", "data": "MAEC", "fingerprint": "BB", "seen": 40, "source": "chosen"},
+        {"format": "smime", "data": "MAEC", "fingerprint": "CC", "seen": 30, "source": "imported"},
+    ]});
+    let read: PublicKeys = serde_json::from_value(json).unwrap();
+    let owners: Vec<&str> = read.of("bob@example.org").iter().filter(|k| k.is_owners()).map(|k| k.fingerprint.as_str()).collect();
+    assert_eq!(owners, ["CC"]);
+}
+
+/// #2422 (CodeRabbit on #2453): an undo of an import gives the earlier choice back even when newer
+/// collected keys pushed the demoted key out since: the imported key goes before the chosen one
+/// comes back, so the choice is never ended again and evicted on the way.
+#[test]
+fn an_undo_of_an_import_gives_back_a_choice_evicted_since() {
+    let mut keys = PublicKeys::default();
+    keys.add("bob@example.org", key("AA", 100));
+    assert!(keys.choose("bob@example.org", SignatureFormat::Smime, "AA"));
+    let before = keys.clone();
+    keys.add("bob@example.org", PublicKey { source: KeySource::Imported, ..key("BB", 90) });
+    let step = keys.differences(&before);
+    for i in 0..7 {
+        keys.add("bob@example.org", key(&format!("N{i}"), 101 + i));
+    }
+    assert!(!keys.of("bob@example.org").iter().any(|k| k.fingerprint == "AA"));
+    keys.put_back(&before, &step);
+    let kept = keys.of("bob@example.org");
+    assert!(kept.iter().any(|k| k.fingerprint == "AA" && k.source == KeySource::Chosen));
+    assert!(!kept.iter().any(|k| k.fingerprint == "BB"));
+}
+
+/// #2422: a key whose source a later build names (and this one doesn't know) is kept, as only
+/// collected from mail, rather than left out and lost at the next save.
+#[test]
+fn a_source_this_build_doesnt_know_is_kept_as_collected() {
+    let later = serde_json::json!({"ada@example.org": [{"format": "smime", "data": "MAEC", "fingerprint": "BB", "source": "someLaterSource"}]});
+    let read: PublicKeys = serde_json::from_value(later).unwrap();
+    assert_eq!(read.of("ada@example.org").len(), 1, "kept");
+    assert_eq!(read.of("ada@example.org")[0].source, KeySource::Collected);
+}

@@ -1,0 +1,118 @@
+# Personal Mail
+
+Personal Mail is a single-user fork of [MailCraft v0.18.0](https://github.com/UCSLabs/mailcraft/releases/tag/v0.18.0). It is independent of the upstream project. Keep this build on a private host.
+
+## Open the app
+
+The Windows preview uses [127.0.0.1:8772](http://127.0.0.1:8772/). The [sample mailbox](http://127.0.0.1:8772/?sample) is disposable. Changes in sample mode do not sync to your personal mailbox.
+
+1. Click **Connect Gmail** and enter your primary Gmail address. On a custom Workspace domain, choose manual setup under **Advanced options**, then Google.
+2. Use a [Google app password](https://support.google.com/accounts/answer/185833) in the browser. This needs 2-Step Verification and an account that allows app passwords. Leave the Gmail IMAP and SMTP hosts at their defaults. Never put a password in a URL, the source tree, an AI prompt or a chat. This version has no browser Google OAuth flow.
+3. **Sync Inbox** starts the Go worker. Go holds the app password in memory so it can continue reading Inbox after you close the browser. Restarting Go clears the sign-in. Use **Sync Inbox** again to resume. The server must be private and trusted.
+4. Choose **Preview** above the message list for the original words or **Summary** for up to two lines per message. Preview is the default. It may load missing excerpts from Gmail via Go. Summary sends the subject and up to 4,800 characters of visible text to GPT-6 Luna through Go, with two requests at a time for visible rows. Newly visible mail can use API credits. Generated previews are cached with the message in encrypted SQLite. A saved summary remains at the top of the reading pane under **Summary**, even when the list returns to Preview. A manual summary replaces the short one. It stays out of replies and forwards. A small spinner on each row shows active work. Hover to see every task in progress, including Jev filtering, Luna review and summary generation.
+5. Select a downloaded message for **Home > Assistant** or the reading pane's **Summarize** and **Rewrite** actions. You can redact the proposed text first. The assistant accepts up to 12,000 characters and excludes attachments.
+6. In a draft, highlight a passage and right-click **Rewrite** to choose **Polish**, **Shorten**, **Professional** or **Friendly**. Review the passage and click **Rewrite**. **Apply** inserts the suggestion as plain text. Ctrl+Z undoes it. Nothing is sent automatically. The toolbar button can work on the entire editable draft. Check the preview for pasted quotes or signatures that lack markers.
+7. A small **AI quota · Top up** link appears in the footer on an API billing error when there is room. Dismiss it for this session or open the billing page. A successful request clears the warning. The [API and ChatGPT have separate billing](https://help.openai.com/en/articles/9039756-managing-billing-for-chatgpt-and-the-api-platform).
+
+### Gmail connection checks
+
+- **Connect** activates after all 16 app-password characters are present. Google’s groups can be separated by spaces. Use a password generated for the same Google address. Pressing Enter with an incomplete value makes no network request.
+- **IMAP sign-in rejected** means the connection reached the authentication step. Check the account and app password. **SMTP sign-in rejected** refers to the outgoing connection. The setup checks both before saving the account.
+- **Mail connection interrupted** means the tunnel closed. Check that the relay is still running, that the page was opened at its exact configured origin and that it can reach imap.gmail.com on 993 and smtp.gmail.com on 465. If the server just restarted, reload the page to obtain a fresh browser session.
+- After connecting, **Sync Inbox** replaces **Connect Gmail**. SQLite sync has its own indicator. An empty cache with **Encrypted · Saved** does not establish a Gmail connection.
+
+### Current limits
+
+- Use the page arrows at the bottom of the Inbox list to change pages. Go returns up to 200 Inbox positions per page, plus local folders, drafts and pending moves. Changing pages reloads the app and releases the previous page. Wait for saves before switching. Search, counts and mailbox exports in the browser cover the loaded subset. Use a server backup for a complete copy.
+- Go reads the Inbox in read-only mode, saves headers first and collects full messages gradually. It checks stored UIDs before downloading. Opening a message can fetch it sooner. MailCraft can push read, starred and answered flags. Filing and deletion in this version stay local.
+- The background worker skips individual messages above 32 MiB. Browser downloads and SMTP messages are limited to 8 MiB each. The browser can release older fetched bodies once it reaches eight ordinary messages or 8 MiB of loaded content. Selected mail, drafts, imports, protected originals and local edits may need additional memory. WebAssembly can reuse freed memory without returning it to the operating system.
+- Sending mail, running rules and using AI require the browser to be open. A disconnected tab holds unsaved edits only in memory. Keep the tab open and retry until storage confirms the update.
+- This is a private, single-owner build. Choose one browser tab for editing. The browser does not merge conflicting saves. This build has no multi-user isolation.
+
+## Neural Mail Filter
+
+Open **Home → Rules → Neural Mail Filter** or use **Home > Neural Mail Filter**. Start with the eight suggested local category and folder pairs or add your own. Under **Manage Rules**, enable a local rule with one category condition and one move action. Its name describes the topic. Rules with exceptions, extra actions, account changes or unsafe destinations are excluded. A category can also be used via an existing custom folder.
+
+Use **+ New category** to supply a name and optional destination. **Matching folder** creates a local folder with the category name or reuses an existing one. Choose **Edit** next to a category to refine its scope. In **What belongs here**, describe its purpose. Use **Include** and **Exclude** for positive and negative examples, each up to 240 characters. For Travel, include confirmed flights and hotel bookings and exclude airfare sales. Jev receives this guidance with future classification requests, so use general examples. It affects future scores without retraining the model. Category refinements stay alongside MailCraft’s encrypted mailbox. To return to the original rule description, clear all three fields and save. Change rule order and destinations under **Manage Rules**.
+
+Choose **Filter newest 20** on the first Inbox page for a single batch, or select Inbox mail and choose **Filter selected**. The dialog tracks checked and filed messages, plus second opinions from Luna. Its category totals include read and unread mail in local folders and on the loaded page. A message can count toward several categories and just one destination folder. The sidebar shows totals for local custom folders. The Gmail download indicator and Jev activity are separate. MailCraft sends the sender, subject and up to 2,400 characters of visible text to Jev via Go. No attachments are sent. MailCraft uses an independent yes/no score for each saved category. It applies every category scoring at least 75% and files using the first matching rule in MailCraft order. Uncertain mail stays in Inbox.
+
+**Automatically filter incoming mail on every page** starts from the current Inbox position and skips historical mail. Jev runs while MailCraft is open and catches up on the next visit. Go keeps downloading headers and bodies while the tab is closed, as long as Gmail remains connected. Filtering can overlap across arrivals. A spinner beside the sender shows an active job. MailCraft and Go each cap Jev at ten simultaneous calls. Each provider call times out after 30 seconds. Failed incoming jobs retry indefinitely after 3, 9, 27, 81, 243 and 729 seconds, then every 15 minutes. The queue is encrypted with the mailbox. Waiting retries free up slots. Stopping the automatic filter clears its pending work.
+
+**Move likely spam to Junk E-mail** applies a 98% threshold before category rules. It skips contacts, safe senders, the account owner and marked or previously handled messages. Use **Junk > Not Junk** to correct a decision. Protected messages are skipped before model submission. Check category assignments periodically.
+
+**Ask Luna to review borderline junk** adds an optional second opinion. Jev scores of 80% through just under 98% send the same sender, subject and text excerpt to GPT-6 Luna via the Go relay. The second opinion can consume OpenAI API credits. No attachments, Jev scores or rules are submitted. At most two reviews run at once. A clear junk verdict uses MailCraft’s local Junk action. A legitimate verdict resumes normal category filing. Uncertain, invalid or failed reviews leave the message in Inbox. Lower scores follow ordinary filing. Scores at or above 98% keep the direct Jev decision. The review route requires the configured OpenAI Luna model and refuses alternative endpoints. Disable the review checkbox at any time to return to Jev alone.
+
+**Suggest categories** scans loaded mail in the current account, including local folders and the current Inbox page. It uses subjects, cached excerpts and available message text. It makes no storage or model requests of its own. It ranks a built-in English topic list by recurring matches, skips names and aliases already present, and requires at least two matching messages. Expand examples, select useful topics, and edit the names and descriptions in **Review**. **Add rules** creates matching local folders and saved MailCraft category rules that Jev uses on subsequent runs. Original messages stay in place.
+
+## Gmail and the local cache
+
+Gmail is authoritative for Inbox membership and flags. Go scans Gmail over IMAP about every five minutes and **Sync Inbox** requests an earlier scan. Go pushes progress and the latest completed scan revision to the open browser over a same-origin authenticated WebSocket at `/tunnel/events`. MailCraft checks for changes on connection, reconnection and new revisions. If WebSocket upgrades fail, the client retries the socket and falls back to HTTP status checks every 30 seconds. There is no routine status or arrival polling while connected. Mail downloads and comparisons remain bounded HTTP requests. The open app compares loaded Inbox rows to that scan, including when total counts are unchanged. Local unsynced edits, drafts and filing decisions are preserved. A partial page never establishes a removal. A change of Gmail UID validity pauses reconciliation to prevent messages from being matched to reused identifiers. The cache needs a deliberate rebind if that happens. MailCraft does not create Gmail filters or labels, archive Gmail messages, or send deletion commands when Jev files mail.
+
+Gmail can repopulate received messages. Custom views, rules, summaries, drafts and pending actions live in the encrypted store. Keep a backup of that state. The service blocks new retrieval of stale Gmail content after a complete scan. Old encrypted records can still occupy disk space.
+
+Choose **Server attachments** in the reading pane to cache the message's attachments on demand. Files download through an authenticated browser download without loading the whole file into WebAssembly. The attachment quota is 1 GB (1,000,000,000 decoded bytes) in addition to the raw Gmail mirror and SQLite overhead. The server uses encrypted 128 KiB chunks. If a set of attachments would exceed the quota, the server declines to cache it and leaves existing files in place. The 32 MiB total source-message limit and the 8 MiB ordinary browser message limit still apply. Use Gmail directly for larger messages.
+
+## Deployment with Docker Compose
+
+Build from this checkout. The earlier preview image predates encryption and must not be used with an upgraded database. Set MAIL_KEY_PATH to a private 64-character hex key file on the host, outside the repository and the data volume. Generate it once with a secure random generator such as openssl rand -hex 32. Restrict read access to the owner and container UID 65532. Back up the key separately and reuse it for every restart.
+
+Use Docker Engine with Compose on Linux containers. The build targets Linux ARM64 or x86-64 on a matching build host. Only ARM64 was run during development. Run commands from the repository root. The local Windows preview and Compose both default to host port 8772. Stop the preview before using the same port. Launching a container on a different machine creates a separate data store.
+
+```sh
+docker compose config --quiet
+docker compose up --build -d
+docker compose logs mail
+```
+
+The service listens on host loopback only. Check [the health endpoint](http://127.0.0.1:8772/health) for HTTP 204. The container runs without root or extra capabilities. Its root is read-only. The writable named volume `personal-mail-data` holds `/data/inbox.sqlite` and its WAL files. Recreate containers freely with that volume attached. Removing the volume erases that deployment's data.
+
+For hosts that block outbound SMTP, set `MAIL_RECEIVE_ONLY=1` before starting the container. Setup checks IMAP alone, the status bar displays **Receive only** and the relay refuses SMTP. Messages queued in Outbox could send if you later enable sending. Review the Outbox before changing this setting.
+
+### Private HTTPS site
+
+Serve the app at the root of a dedicated HTTPS hostname. Keep the port private. Configure your trusted reverse proxy to preserve the public Host header, support WebSocket upgrades, allow uploads up to 65 MiB, and disable response buffering for the streaming LLM route. Route all requests to the same instance. Use only a trusted private computer for the loopback default, which has no password challenge.
+
+Copy `.env.example` to an untracked `.env` beside `compose.yaml`. Set `MAIL_ORIGIN` to the exact public origin, such as `https://mail.example.org` without a trailing slash, and set `RELAY_PASSWORD` to a strong random password of at least 24 characters. Use the username `owner`. The relay refuses a non-loopback origin without HTTPS and a password. Do not expose the default loopback configuration publicly or rewrite the incoming Host to fake loopback. Use a persistent private browser profile.
+
+### Optional AI settings
+
+Set these values on the server, then recreate the container. For the native preview set them as process environment variables when starting the relay. The Windows launcher can read the Jev key and OPENAI_API_KEY from Desktop/shared/api keys.md when no explicit provider key is present. Keep that file private.
+
+| Variable | Value |
+| --- | --- |
+| `TYPESAFE_API_KEY` | A [TypeSafe](https://api.typesafe.ai/docs) key for Jev |
+| `OPENAI_API_KEY` | OpenAI API credential for the Responses API |
+| `OPENAI_MODEL` | Defaults to `gpt-6-luna` |
+| `LLM_MODEL` | Model name for an explicitly configured alternative endpoint |
+| `LLM_ENDPOINT` | Full OpenAI-compatible chat completions endpoint, including the path |
+| `LLM_API_KEY` | Bearer key when the endpoint requires one |
+
+MailCraft builds prompts and validates typed Jev answers. The Go relay controls provider URLs, models and keys, strips site credentials and refuses redirects. It requests text-only OpenAI responses with storage disabled. Review [OpenAI data controls](https://developers.openai.com/api/docs/guides/your-data) and [TypeSafe retention settings](https://help.typesafe.ai/articles/5974925716). Selected mail goes to the chosen provider. A custom LLM endpoint takes precedence over OpenAI. A loopback URL inside Docker refers to the container itself.
+
+## Storage and recovery
+
+Go encrypts the mailbox, preferences, Gmail index and individual MIME records with AES-256-GCM before SQLite writes. SQLite structure, revision hashes, record sizes, opaque account identifiers, UIDs and timestamps remain visible. The local browser reads mail into memory using no-store requests. Old synced Cache Storage entries are retired after confirming the server copy. This does not erase historical backups, browser recovery files or operating system swap. Protect the host and browser profile. An authorized session on a running server can read mail.
+
+On Windows the default random encryption key is in the current user's Credential Manager, identified by the absolute database path. Moving the file or changing users can prevent decryption. Protect the credential separately before any migration. Docker uses the mounted key file instead. A missing or wrong key cannot open an encrypted database. Stop the service and back up the data directory with its SQLite sidecars, or use the [SQLite backup API](https://sqlite.org/backup.html). Never share one database between two running relays.
+
+The native mailbox document has a 64 MiB cap. Stored MIME records and the encrypted Gmail index are separate. Go merges page saves with off-page messages using revision checks. Wait for **Encrypted · Saved** before closing. A revision conflict requires preserving your edits before reloading.
+
+## Developer checks
+
+```sh
+cd relay
+go test ./...
+go vet ./...
+cd ..
+cargo test --locked -p mailcraft-proto
+cargo test --locked -p mailcraft-web --test neural_filter --test incoming --test message_activity --test spam_filter
+rustc --edition 2024 --test apps/mailcraft-web/tests/revisions.rs -o target/revisions
+rustc --edition 2024 --test apps/mailcraft-web/tests/google_password.rs -o target/password-tests
+./target/revisions
+./target/password-tests
+```
+
+The local Windows checkout includes a compiled preview in `dist/web`. Run `./Start-PersonalMail.ps1` from PowerShell if the preview is stopped. For a fresh build use Compose. A native Rust web build also needs Trunk 0.21.14, wasm-bindgen 0.2.129 and the wasm32-unknown-unknown target. The packaging step externalizes Trunk's initialization script because the relay disallows inline scripts. Trunk alone is insufficient. See the Dockerfile for the build commands.
+
+For synthetic browser testing, run `MAIL_SANDBOX=1 go test -run TestBrowserSandbox -timeout 30m` inside `relay` on a POSIX shell after building the static site. Open port 8788 in a separate browser profile, choose a fictional address such as `tester@studio.example`, select Advanced options and Google manually, and use 16 fictional letters. This test fixture has no network connection to Gmail or AI providers. Stop it after testing.
