@@ -350,3 +350,90 @@ func TestReaderRefreshFollowsGmail(t *testing.T) {
 		t.Fatal("stale mail returned")
 	}
 }
+
+func TestReaderFolderUnreadBeforePagination(t *testing.T) {
+	s, creds := ownerFixture(t)
+	readerSeed(t, s)
+	tok := readerCall(t, s, "login", "", creds, 204).Header().Get("X-Reader-Token")
+	readerCall(t, s, "page", tok, "{\"view\":\"all\",\"unreadOnly\":true}", 400)
+	readerCall(t, s, "page", tok, "{\"view\":\"folder\",\"unreadOnly\":true}", 400)
+	folder := func(name string, unread bool, offset int, snapshot string) readerPage {
+		t.Helper()
+		b, err := json.Marshal(readerQuery{View: "folder", Folder: name, UnreadOnly: unread, Offset: offset, Snapshot: snapshot})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var page readerPage
+		w := readerCall(t, s, "page", tok, string(b), 200)
+		if err = json.Unmarshal(w.Body.Bytes(), &page); err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range page.Rows {
+			if r.Folder != name || (unread && r.Read) {
+				t.Fatal("folder filter leaked a message")
+			}
+		}
+		return page
+	}
+	if p := folder("Travel", true, 0, ""); len(p.Rows) != 0 || p.Next != 0 {
+		t.Fatal("expected an empty unread list")
+	}
+	tx, err := s.store.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, raw, err := s.store.readDoc(t.Context(), tx, "mailbox")
+	tx.Rollback()
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := parseDoc(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// File Inbox messages into Travel. Keep the three newest read and
+	// make older mail unread, including matches beyond the first 30 rows.
+	var pending []map[string]source
+	if err = json.Unmarshal(doc.fields["pending"], &pending); err != nil {
+		t.Fatal(err)
+	}
+	for id, data := range doc.messages {
+		if id == 4 || id == 5 || id == 6 {
+			continue
+		}
+		var m map[string]any
+		if err = json.Unmarshal(data, &m); err != nil {
+			t.Fatal(err)
+		}
+		m["folder"], m["uid"], m["read"] = 4, 0, id <= 3
+		doc.messages[id], err = json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pending = append(pending, map[string]source{"move": {Account: 1, Message: id, UID: uint32(id), From: "INBOX"}})
+	}
+	doc.fields["pending"], err = json.Marshal(pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated, err := doc.encode(doc.messages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev := fmt.Sprintf("%q", fingerprint(updated))
+	if _, err = s.store.db.Exec("UPDATE documents SET content=?,rev=? WHERE name='mailbox'", s.store.seal("doc/mailbox/"+rev, updated), rev); err != nil {
+		t.Fatal(err)
+	}
+	first := folder("Travel", true, 0, "")
+	if len(first.Rows) != 30 || first.Next != 30 {
+		t.Fatal("unread first page incomplete")
+	}
+	last := folder("Travel", true, first.Next, first.Snapshot)
+	if len(last.Rows) != 9 || last.Next != 0 || last.Rows[8].Subject != "Workshop notes 45" {
+		t.Fatal("missing older unread mail")
+	}
+	all := folder("Travel", false, 0, "")
+	if len(all.Rows) != 30 || !all.Rows[0].Read || all.Snapshot != first.Snapshot {
+		t.Fatal("switching filters changed mail")
+	}
+}

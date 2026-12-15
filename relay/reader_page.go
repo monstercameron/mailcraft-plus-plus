@@ -264,11 +264,15 @@ func (s *storage) readerPage(ctx context.Context, q readerQuery, helper string) 
 			saved = msg.mailboxMessage
 		}
 		read := saved.effectiveRead(inbox, src)
+		folder := inbox
+		if known {
+			folder = msg.Folder
+		}
+		// Use the same flag as the count and filter before slicing a page.
+		if q.View == "folder" && (folders[folder] != q.Folder || (q.UnreadOnly && read)) {
+			continue
+		}
 		if counts != nil {
-			folder := inbox
-			if known {
-				folder = msg.Folder
-			}
 			count := counts[folders[folder]]
 			if read {
 				count.Read++
@@ -306,10 +310,6 @@ func (s *storage) readerPage(ctx context.Context, q readerQuery, helper string) 
 			r.Categories = append(r.Categories, readerClip(name, 96))
 		}
 		switch q.View {
-		case "folder":
-			if r.Folder != q.Folder {
-				continue
-			}
 		case "unread":
 			if r.Read || msg.Folder != inbox {
 				continue

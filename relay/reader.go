@@ -20,12 +20,13 @@ func readerDigest(value string) [32]byte { return sha256.Sum256([]byte("reader\x
 type readerQuery struct {
 	View, Folder, Query, ID, Snapshot string
 	Offset                            int
+	UnreadOnly                        bool
 }
 
 func (q readerQuery) valid() bool {
 	if q.Offset < 0 || q.Offset > 100000 || len(q.Query) > 512 || len(q.Folder) > 512 || len(q.Snapshot) > 64 ||
 		(q.Offset != 0 && len(q.Snapshot) != 64) || (q.View != "search" && q.Query != "") ||
-		(q.View != "folder" && q.Folder != "") || (q.View != "detail" && q.ID != "") {
+		(q.View != "folder" && (q.Folder != "" || q.UnreadOnly)) || (q.View != "detail" && q.ID != "") {
 		return false
 	}
 	switch q.View {
