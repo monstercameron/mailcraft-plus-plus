@@ -65,7 +65,7 @@ Rebuild the bridge after changing Rust code. For distribution build and copy the
 
 Build with the same HTTPS origin as the relay. Sign the release with a private Android signing key and verify it with `apksigner verify --print-certs`. Keep that key for upgrades. Mount a directory containing just the signed `MailCraft.apk` read-only at `/site/android` in the relay container. Do not include any keys, credentials or user data in the APK or mount.
 
-On an HTTPS site with owner sign-in enabled, the lock screen links to `/android/MailCraft.apk` when the file is present. This single file is publicly downloadable. Readers must still sign in to access mail. Remove the file to withdraw the download.
+On an HTTPS site with owner sign-in enabled, the lock screen links to `/android/MailCraft.apk` when the file is present. Both lock screens show the APK version and a selectable MD5 checksum. The relay reads the version from the signed asset generated from Android’s `versionName` and computes the checksum once per file. Replace the APK by atomic rename to refresh both values. For automated checks, use `X-APK-Version` and `X-APK-MD5` on a HEAD request. Older APKs without the asset show only the checksum. Use the signing certificate to verify authenticity. This single file is publicly downloadable. Readers must still sign in to access mail. Remove the file to withdraw the download.
 
 ## Emulator checks
 

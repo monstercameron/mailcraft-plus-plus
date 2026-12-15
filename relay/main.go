@@ -32,6 +32,7 @@ type endpoint struct {
 }
 
 type relay struct {
+	android       androidCache
 	documentSlots chan struct{}
 	store         *storage
 	gmail         gmailSync
@@ -336,13 +337,20 @@ func (s *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	full := filepath.Join(s.root, name)
-	if name == "index.html" && s.androidAvailable() {
+	var details *androidDetails
+	if name == "index.html" {
+		details = s.androidDownload()
+	}
+	if details != nil {
 		page, err := os.ReadFile(full)
 		if err != nil {
 			http.NotFound(w, r)
 			return
 		}
-		page = bytes.Replace(page, []byte("<template>mailcraft-android-download</template>"), []byte(androidLink), 1)
+		var link bytes.Buffer
+		if err := androidTemplate.Execute(&link, details); err == nil {
+			page = bytes.Replace(page, []byte("<template>mailcraft-android-download</template>"), link.Bytes(), 1)
+		}
 		h.Set("Content-Type", "text/html; charset=utf-8")
 		http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(page))
 		return

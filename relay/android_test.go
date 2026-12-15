@@ -2,11 +2,16 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
+	"crypto/md5"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAndroidDownload(t *testing.T) {
@@ -72,8 +77,59 @@ func TestAndroidDownload(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := ownerRequest(t, s, "/session/login", nil, body, s.origin, "", 204).Result().Cookies()[0]
-	if ownerRequest(t, s, "/", c, "", "", "", 200).Body.String() != androidLink {
-		t.Fatal("missing in-app download")
+	inApp := func() string { return ownerRequest(t, s, "/", c, "", "", "", 200).Body.String() }
+	if link := inApp(); !strings.Contains(link, androidPath) || !strings.Contains(link, fmt.Sprintf("%x", md5.Sum([]byte("fixture")))) || !strings.Contains(login(), link) {
+		t.Fatal("lock screens should share the same link and checksum for a legacy package")
+	}
+	// Publish a fresh APK by rename, preserving both mtime and size.
+	publish := func(version string) []byte {
+		t.Helper()
+		var apk bytes.Buffer
+		z := zip.NewWriter(&apk)
+		entry, err := z.CreateHeader(&zip.FileHeader{Name: "assets/mailcraft-version.txt", Method: zip.Store})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := entry.Write([]byte(version)); err != nil {
+			t.Fatal(err)
+		}
+		if err := z.Close(); err != nil {
+			t.Fatal(err)
+		}
+		tmp := name + ".tmp"
+		if err := os.WriteFile(tmp, apk.Bytes(), 0600); err != nil {
+			t.Fatal(err)
+		}
+		stamp := time.Unix(1700000000, 0)
+		if err := os.Chtimes(tmp, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, name); err != nil {
+			t.Fatal(err)
+		}
+		return apk.Bytes()
+	}
+	for _, v := range []string{"5.6.7", "5.6.8"} {
+		apk := publish(v)
+		sum := fmt.Sprintf("%x", md5.Sum(apk))
+		link := inApp()
+		if !strings.Contains(link, "v"+v) || !strings.Contains(link, sum) || !strings.Contains(login(), link) {
+			t.Fatal("stale or missing APK information", link)
+		}
+		for _, method := range []string{"HEAD", "GET"} {
+			r := httptest.NewRequest(method, s.origin+androidPath, nil)
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, r)
+			if w.Code != 200 || w.Header().Get("X-APK-Version") != v || w.Header().Get("X-APK-MD5") != sum || (method == "GET" && !bytes.Equal(w.Body.Bytes(), apk)) || (method == "HEAD" && w.Body.Len() != 0) {
+				t.Fatal("incorrect APK response", method)
+			}
+		}
+	}
+	for _, bad := range []string{"<script>bad</script>", "0.1.2" + strings.Repeat(" ", 64)} {
+		publish(bad)
+		if d := s.androidDownload(); d == nil || d.Version != "" || d.MD5 == "" {
+			t.Fatal("invalid version handling")
+		}
 	}
 	if err := os.Truncate(name, 0); err != nil {
 		t.Fatal(err)

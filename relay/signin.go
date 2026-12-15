@@ -10,7 +10,7 @@ import (
 type signInData struct {
 	Message  string
 	ShowCode bool
-	Android  bool
+	Android  *androidDetails
 }
 
 func showSignInCode(status int, message string) bool {
@@ -41,7 +41,7 @@ func (s *relay) signInPage(w http.ResponseWriter, status int, message string) {
 	if err == nil {
 		_ = page.Execute(w, signInData{
 			Message:  message,
-			Android:  s.androidAvailable(),
+			Android:  s.androidDownload(),
 			ShowCode: showSignInCode(status, message),
 		})
 	}
@@ -91,5 +91,5 @@ p[role="alert"]{color:var(--error);margin:0 0 14px}
 <button id="passkey-btn" type="button" class="secondary">Sign in with passkey</button>
 <p id="passkey-status" role="alert" hidden></p>
 </div>
-{{if .Android}}` + androidLink + `{{end}}
+{{with .Android}}` + androidLink + `{{end}}
 </main><script src="/auth/passkeys/login.js" defer></script></body></html>`

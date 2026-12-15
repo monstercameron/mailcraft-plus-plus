@@ -8,6 +8,21 @@ val nativeReader = file("src/main/jniLibs/arm64-v8a/libpersonal_reader.so")
 tasks.register("verifyReaderBridge") {
     doLast { check(nativeReader.isFile) { "Build the ARM64 reader library first. See README.md." } }
 }
+// Package the same version used by Android so the relay can identify a
+// mounted APK independently of its own release.
+abstract class ReaderVersionAsset : DefaultTask() {
+    @get:Input abstract val versionName: Property<String>
+    @get:OutputDirectory abstract val directory: DirectoryProperty
+    @TaskAction fun write() {
+        directory.file("mailcraft-version.txt").get().asFile.writeText(versionName.get())
+    }
+}
+androidComponents.onVariants { variant ->
+    val generate = tasks.register<ReaderVersionAsset>("generate${variant.name.replaceFirstChar { it.uppercase() }}ReaderVersion") {
+        versionName.set(variant.outputs.single().versionName)
+    }
+    variant.sources.assets?.addGeneratedSourceDirectory(generate, ReaderVersionAsset::directory)
+}
 tasks.matching { it.name == "preBuild" }.configureEach { dependsOn("verifyReaderBridge") }
 android {
     namespace = "work.mailcraft.personal"
