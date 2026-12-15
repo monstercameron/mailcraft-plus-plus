@@ -1,28 +1,82 @@
 # MailCraft++
 
-**We wanted a decent mail client we could open anywhere.** One that remembers how we sort mail, shows the important part of a long thread before we open it, and lets us rewrite one awkward sentence without handing over the entire draft.
+**We wanted a decent mail client we could open anywhere.** One that could tell a plane ticket from a fare sale, put a deadline where we'd actually see it, and help us fix one sentence without rewriting the whole email.
 
-So we took the desktop-style reading pane, ribbon and rules from [MailCraft](https://github.com/UCSLabs/mailcraft) and brought them to a browser. The result is **Personal Mail**, a self-hosted client for one Gmail account. Run it on a machine you trust and open the same inbox from another computer.
+We built **Personal Mail** on [MailCraft](https://github.com/UCSLabs/mailcraft). It's a self-hosted web app for one Gmail account. **TypeSafe Jev** sorts incoming mail using categories you define. **GPT-6 Luna** writes two-line summaries, helps with replies and gives questionable junk a second look. You can use the inbox with both switched off.
 
-[Try it locally](#try-it-locally) · [How filing works](#one-trip-three-messages) · [What leaves the server](#what-leaves-the-server) · [Deploy](#deploy-on-your-own-host) · [Operator guide](PERSONAL-MAIL.md)
+[Run it locally](#try-it-locally) · [See what changed](#what-we-changed-in-mailcraft) · [Check what goes to each model](#what-leaves-the-server) · [Deploy with Docker](#deploy-on-your-own-host) · [Version 0.1.1](VERSION)
 
-> **Early release · [0.1.0](VERSION)** — Single owner, one editing tab at a time. Gmail remains the source of truth for the Inbox. Your folders, rules, drafts and summaries live in an encrypted server-side store. AI features are optional.
+## See the deadline before you open the email
 
-## One trip, three messages
+Switch the message list from **Preview** to **Summary**. Here's what the same two messages might look like in each mode.
 
-Create a **Travel** category under **Home → Neural Mail Filter**. Include confirmed bookings and itinerary changes. Exclude fare sales. Add a **Receipts** category for proof of payment. Put Travel first in the rules list.
+| Sender and subject | Preview | Summary |
+| --- | --- | --- |
+| **Northline Air** · An update to your trip | Thank you for choosing Northline Air. We’re writing to let you know… | Flight moved up to 7:10 AM.<br>Check in by 6:25 at Terminal 2. |
+| **Mira** · Monday planning | Hi, thanks for pulling everything together last week. I had a chance… | Send the revised agenda by Friday.<br>Include the two budget options. |
 
-| Mail arrives | What the rules can do |
+Luna works on visible rows, two at a time. Scrolling past a message leaves it unread. Open it and the saved **Summary** sits above the original text, even if you switch the list back to Preview. Replies and forwards leave the summary out.
+
+## Tell Jev what belongs together
+
+An airline can send you a booking, a receipt and a weekend sale from the same address. A sender rule puts all three in the same folder. In **Home → Neural Mail Filter → New category**, you can describe the difference.
+
+> **Travel**<br>
+> **What belongs here** · Trips I've actually booked<br>
+> **Include** · Flight confirmations, hotel reservations, gate and schedule changes<br>
+> **Exclude** · Fare alerts, loyalty offers and destination guides
+
+In a live Jev check with two invented emails, a confirmed booking scored **96%** for Travel. A fare promotion scored **10%**. Those two scores illustrate the rule. Accuracy depends on your mail and guidance.
+
+Jev scores each saved category independently. A paid flight booking can earn both **Travel** and **Receipts**. Every category at 75% or above applies, and the first matching MailCraft rule chooses the folder. **Edit** refines future decisions. Existing mail stays put.
+
+**Suggest categories** looks for recurring topics missing from your rules. It scans only the current page and local folders already in memory, using a built-in English topic list. Review the matching examples, edit the suggestions and save the ones you want. Jev uses those rules on its next pass.
+
+**Gmail keeps the originals.** Filing changes your view in Personal Mail. Jev can't create Gmail labels, archive the original or delete mail.
+
+## Give borderline junk a second opinion
+
+Enable **Move likely spam to Junk E-mail**, then **Ask Luna to review borderline junk**. The second check is optional. Luna sees the same excerpt and makes an independent decision without seeing Jev's score.
+
+| Jev junk score | With both options on |
 | --- | --- |
-| “Flight confirmed · payment received” | Apply **Travel** and **Receipts**. The first matching rule files it under **Travel**. |
-| “Your gate has changed” | Show a two-line summary in the list. Open the message to see **Summary** above the original email. |
-| “Half-price flights this weekend” | Leave the promotion out of **Travel**. Refine the examples if the filter gets it wrong. |
+| Below 80% | Continue with category rules. |
+| 80% to below 98% | Ask Luna. Confirmed junk goes to local Junk. Legitimate mail goes through filing. Uncertain answers, invalid results and timeouts leave the message in Inbox. |
+| 98% or higher | Move directly to local Junk. Use **Not Junk** to correct a mistake. |
 
-That filing stays in Personal Mail. Jev never creates a Gmail label, archives a message or deletes mail. You can switch the list back to **Preview** and still see a saved summary when you open the message.
+## Rewrite just the part you selected
 
-- **Find missing categories.** The suggestion wizard looks at the mail already loaded in memory. You choose which suggestions become rules.
-- **Give uncertain junk a second look.** Optionally ask Luna to review Jev scores from 80% to below 98%. A failed or uncertain review leaves the message in the Inbox.
-- **Edit only what you select.** Highlight part of a draft, right-click **Rewrite**, choose a style, then review the edit before applying it. Undo works as usual.
+Highlight a sentence in a draft and right-click **Rewrite → Shorten**.
+
+> **Selected** · I was wondering if you might be able to take a look at the attached proposal and get back to me with your thoughts by Friday.<br>
+> **Suggested** · Could you review the attached proposal by Friday?
+
+Choose **Polish**, **Shorten**, **Professional** or **Friendly**. Review the suggestion, then **Apply** or keep the original. **Ctrl+Z** undoes the change. For a new response, open **Home → Assistant → Draft reply** and edit the text you want to share before asking Luna. You decide what gets sent.
+
+## What we changed in MailCraft
+
+We kept the Rust mail engine, command ribbon, reading pane and rule system. We added the Gmail connection, encrypted server cache and AI actions around those familiar controls.
+
+- **A browser client with a small Go server.** MailCraft runs as WebAssembly. Go handles Gmail connections, storage and model traffic. Provider keys stay on the server.
+- **A bounded inbox.** The browser loads up to 200 Inbox positions per page and fetches bodies on demand. Go gradually fills an encrypted SQLite cache and manages a separate 1 GB attachment cache. Search covers the loaded mail.
+- **Live updates.** Go checks Gmail about every five minutes, or sooner with **Sync Inbox**, and pushes changes to the open app over a WebSocket. Go can keep syncing with the browser closed. Jev catches up when you return.
+- **Background filing.** Up to ten Jev requests run concurrently. Each has a 30-second timeout. Failed incoming jobs retry after 3, 9, 27 seconds and so on, up to a 15-minute interval. The encrypted queue survives a reload.
+- **One activity indicator per message.** Hover the spinner beside a sender to see which jobs are running, even when filtering and summarizing overlap. A quiet footer notice flags exhausted AI credits.
+
+**Current limits** · One owner, one editing tab at a time. Gmail holds the original Inbox messages. Read, starred and answered flags can sync back. Your custom folders, rules, drafts and summaries live in the encrypted store. [Read the storage and recovery guide](PERSONAL-MAIL.md#storage-and-recovery).
+
+## What leaves the server
+
+Leave provider keys unset to use the client without AI. To enable a feature, set its server-side key in the private `.env` file following [the example](.env.example) and recreate the container. Model calls can use paid API credits.
+
+| Feature | Recipient and input |
+| --- | --- |
+| Category suggestions | Runs in the browser on loaded mail. No provider request. |
+| Neural Mail Filter | TypeSafe Jev gets category guidance, sender, subject and up to 2,400 characters of visible text. Set `TYPESAFE_API_KEY`. |
+| Optional second opinion | OpenAI Luna gets the sender, subject and same excerpt for borderline junk. Set `OPENAI_API_KEY`. |
+| Summaries, rewrites and reply drafts | By default, OpenAI Luna gets the subject and up to 4,800 characters per visible list item in **Summary** mode, or the text submitted through the assistant. Set `OPENAI_API_KEY`. |
+
+Attachments stay out of model requests. The relay encrypts cached message data with AES-256-GCM before writing to SQLite. A running server can read it, and some metadata remains visible on disk. Protect the host, browser session and backups.
 
 ## Try it locally
 
@@ -55,35 +109,12 @@ For your own mail, open [Personal Mail](http://127.0.0.1:8772/), choose **Connec
 
 **On subsequent starts**, run `docker compose up -d`. Back up the data volume and its key separately. Replacing the key makes the existing database unreadable.
 
-## What runs where
-
-| Component | Responsibility |
-| --- | --- |
-| [Browser · Rust and WebAssembly](apps/mailcraft-web/) | Displays up to 200 Inbox positions per page, loads message bodies on demand, evaluates rules and builds model requests. Search covers the loaded subset. |
-| [Relay · Go](relay/) | Connects to Gmail, manages the encrypted SQLite cache and forwards model requests. Checks the Inbox about every five minutes and pushes changes over a WebSocket. **Sync Inbox** requests an earlier check. |
-| Gmail | Holds the original Inbox messages. Read, starred and answered flags can sync back. Local categories and filing decisions stay in Personal Mail. |
-
-The relay can keep collecting messages while the browser is closed. Automatic classification catches up when you reopen it. A separate 1 GB attachment cache lets you download files without loading them into WebAssembly. [See size limits, recovery and troubleshooting](PERSONAL-MAIL.md).
-
-## What leaves the server
-
-Leave provider keys unset to use the client without AI. To enable a feature, set its server-side key in the private `.env` file following [the example](.env.example) and recreate the container. Model calls can use paid API credits.
-
-| Feature | Recipient and input |
-| --- | --- |
-| Category suggestions | Runs in the browser on loaded mail. No provider request. |
-| Neural Mail Filter | TypeSafe Jev gets category guidance, sender, subject and up to 2,400 characters of visible text. Set `TYPESAFE_API_KEY`. |
-| Optional second opinion | OpenAI Luna gets the sender, subject and same excerpt for borderline junk. Set `OPENAI_API_KEY`. |
-| Summary and rewrite | By default, OpenAI Luna gets the subject and up to 4,800 characters per visible list item in **Summary** mode, or the text submitted through the assistant. Set `OPENAI_API_KEY`. |
-
-Attachments stay out of model requests. The relay encrypts cached message data with AES-256-GCM before writing to SQLite. A running server can read it, and some metadata remains visible on disk. Protect the host, browser session and backups.
-
 ## Deploy on your own host
 
 1. Check outbound access to Gmail IMAP on port 993 and SMTP on 465. If the host blocks SMTP, set `MAIL_RECEIVE_ONLY=1` in `.env` before starting the service. This skips the SMTP sign-in check, displays a receive-only status and rejects outgoing sends.
 2. Set `MAIL_ORIGIN` to your exact HTTPS origin and `RELAY_PASSWORD` to a unique random value of at least 24 characters. Use the login name `owner`.
 3. Keep port 8772 on loopback. Put a reverse proxy in front of it, preserve the Host header and support WebSocket upgrades. Follow the [HTTPS and storage guide](PERSONAL-MAIL.md#private-https-site) before making it reachable.
-4. Use the source build above or, once published, a versioned GitHub Container Registry image. For release `v0.1.0` the image name is `ghcr.io/<owner>/mailcraft-plus-plus:0.1.0`. Replace `<owner>` with the lowercase GitHub owner and verify the image digest before deploying.
+4. Use the source build above or, once published, a versioned GitHub Container Registry image. For release `v0.1.1` the image name is `ghcr.io/monstercameron/mailcraft-plus-plus:0.1.1`. Verify the image digest before deploying.
 
 ## Build on it
 

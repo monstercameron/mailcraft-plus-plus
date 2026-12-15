@@ -15,6 +15,7 @@
 !apps/mailcraft-web/style.css
 !crates/*/Cargo.toml
 !crates/*/build.rs
+!crates/net/examples/standin.rs
 !crates/*/src/**/*.rs
 !crates/i18n/po/*.po
 !crates/i18n/po/messages.pot
