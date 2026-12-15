@@ -10,7 +10,7 @@ import javax.net.ssl.HttpsURLConnection
 import org.json.JSONObject
 
 data class ReaderState(
-    val alerts:Boolean=false, val screen:String="inbox", val rows:List<MailRow> = emptyList(), val detail:MailRow?=null,
+    val alerts:Boolean=false, val lockEnabled:Boolean=false, val screen:String="inbox", val rows:List<MailRow> = emptyList(), val detail:MailRow?=null,
     val query:String="", val more:Boolean=false, val busy:Boolean=false, val notice:String="",
     val folders:List<String> = emptyList(), val folder:String=""
 )
@@ -30,7 +30,7 @@ internal object Codec {
 internal object Relay {
     private const val MAX = 13 * 1024 * 1024
 
-    private fun <T> post(route:String, token:String, json:JSONObject, read:(HttpsURLConnection)->T):T {
+    private fun <T> post(route:String, token:String, json:JSONObject, publicKey:String?=null, read:(HttpsURLConnection)->T):T {
         val origin=BuildConfig.ORIGIN
         val c=URL("$origin/reader/v1/$route").openConnection(Proxy.NO_PROXY) as HttpsURLConnection
         try {
@@ -44,6 +44,7 @@ internal object Relay {
             c.setRequestProperty("X-Personal-Mail","1")
             c.setRequestProperty("Origin",origin)
             c.setRequestProperty("User-Agent","MailCraft Android")
+            if(publicKey!=null)c.setRequestProperty("X-Reader-Key",publicKey)
             if(token.isNotEmpty()) c.setRequestProperty("Authorization","Bearer $token")
             val data=json.toString().toByteArray()
             c.setFixedLengthStreamingMode(data.size)
@@ -58,6 +59,23 @@ internal object Relay {
             it.getHeaderField("X-Reader-Token")?.takeIf { value -> value.matches(Regex("[a-f0-9]{64}")) }
                 ?: throw RelayError(502)
         }
+    fun enroll(password:String,code:String,key:PhoneKey):String =
+        post("login","",JSONObject().put("password",password).put("code",code),key.publicKey) {
+            if(it.field("X-Reader-Device")!=key.id)throw RelayError(502)
+            it.field("X-Reader-Token")
+        }
+
+    fun challenge(id:String):String =
+        post("challenge","",JSONObject().put("id",id)) { it.field("X-Reader-Challenge") }
+
+    fun resume(key:PhoneKey,nonce:String,proof:String,replacement:PhoneKey?):String =
+        post("resume","",JSONObject().put("id",key.id).put("nonce",nonce)
+            .put("signature",proof).put("replacement",replacement?.publicKey.orEmpty())) {
+            if(it.field("X-Reader-Device")!=(replacement?:key).id)throw RelayError(502)
+            it.field("X-Reader-Token")
+        }
+
+    fun pause(token:String) = post("pause",token,JSONObject()) { Unit }
     fun logout(token:String) = post("logout",token,JSONObject()) { Unit }
     fun status(token:String) = post("status",token,JSONObject()) { it.getHeaderField("X-Reader-Inbox") }
     private fun HttpsURLConnection.field(name:String) =

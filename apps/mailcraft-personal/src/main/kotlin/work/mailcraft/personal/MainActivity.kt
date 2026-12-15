@@ -106,17 +106,27 @@ class MainActivity: ComponentActivity() {
                 window.insetsController?.setSystemBarsAppearance(if (dark) 0 else mask, mask)
             }
             ReaderTheme(mode) {
-                if (session.isEmpty()) {
-                    key(lockedEpoch) { SignIn(ui.busy, ui.notice, ::login) { appearanceDialog = true } }
+                if (checking) {
+                    Surface(Modifier.fillMaxSize()) {
+                        Box(contentAlignment=Alignment.Center) { CircularProgressIndicator() }
+                    }
+                } else if (session.isEmpty()) {
+                    key(lockedEpoch) {
+                        SignIn(ui.busy,ui.notice,lockEnabled,canResume,::reopen,::login) { appearanceDialog=true }
+                    }
                 } else {
                     BackHandler { action("back", "") }
-                    ReaderViews(ui.copy(alerts = MailAlerts.enabled(this)), ::action)
+                    ReaderViews(ui.copy(alerts=MailAlerts.enabled(this),lockEnabled=lockEnabled),::action)
+                    if(lockDialog) {
+                        LockSettings(lockEnabled,PhoneKey.canScan(this),changingLock,::changeLock,
+                            dismiss={lockDialog=false}, lockNow={if(lockEnabled)hide()}, signOut={hide(signOut=true)})
+                    }
                     if (alertDialog) {
                         val enabled = MailAlerts.enabled(this)
                         AlertDialog(onDismissRequest={alertDialog=false},
                             title={Text("Background mail alerts")},
-                            text={Text(if(enabled)"Android checks for new mail about every 15 minutes when online and battery allows. Your inbox stays locked. Alerts hide senders and message text."
-                                else "Get a private notification when mail arrives. Android batches checks about every 15 minutes and can delay them to save battery. Your inbox stays locked.")},
+                            text={Text(if(enabled)"Android checks for new mail about every 15 minutes when online and battery allows. Alerts hide senders and message text."
+                                else "Get a private notification when mail arrives. Android batches checks about every 15 minutes and can delay them to save battery.")},
                             confirmButton={TextButton(onClick=::toggleAlerts){Text(if(enabled)"Turn off" else "Enable alerts")}},
                             dismissButton={TextButton(onClick={alertDialog=false}){Text("Cancel")}})
                     }
@@ -141,11 +151,19 @@ class MainActivity: ComponentActivity() {
         watcher=lifecycleScope.launch {
             var revision:String?=null
             while(isActive && current==session){
-                if(SystemClock.elapsedRealtime()>=expiry){lock();return@launch}
+                if(SystemClock.elapsedRealtime()>=expiry){expired();return@launch}
                 val updated=try { withContext(Dispatchers.IO){Relay.status(current)} }
                     catch(e:CancellationException){throw e}
-                    catch(_:Exception){if(current==session)lock();return@launch}
+                    catch(e:Exception){
+                        if(current==session && !changingLock) {
+                            if((e as? RelayError)?.status in listOf(401,403))expired()
+                            else ui=ui.copy(notice="Connection interrupted. Retrying…")
+                        }
+                        delay(10000)
+                        continue
+                    }
                 if(current!=session)return@launch
+                if(ui.notice=="Connection interrupted. Retrying…")ui=ui.copy(notice="")
                 if(updated!=null && !ui.busy){
                     if(revision!=null && updated!=revision && ui.screen=="inbox" && ui.rows.size<=30)load("inbox")
                     revision=updated
@@ -155,56 +173,162 @@ class MainActivity: ComponentActivity() {
         }
     }
 
-    // Forget displayed data and credentials even when the OS keeps the process.
-    override fun onStop() {
-        lock()
-        super.onStop()
+    private var phone:PhoneKey?=null
+    private var authentication:Job?=null
+    private var lockEnabled by mutableStateOf(false)
+    private var lockDialog by mutableStateOf(false)
+    private var changingLock by mutableStateOf(false)
+    private var checking by mutableStateOf(true)
+    private var canResume by mutableStateOf(false)
+    private var entered=false
+
+    override fun onResume(){
+        super.onResume()
+        if(entered)return
+        entered=true
+        lockEnabled=PhoneKey.lockEnabled(this)
+        canResume=PhoneKey.remembered(this)
+        when {
+            session.isNotEmpty() || canResume -> reopen()
+            else -> checking=false
+        }
     }
-    private fun lock(){
+
+    // Suspend the foreground timer for both modes. A disabled app lock keeps
+    // the current view but does not reveal it until the relay validates access.
+    override fun onStop() {
+        entered=false
+        authentication?.cancel()
         watcher?.cancel()
-        watcher=null
+        changingLock=false
+        checking=true
         appearanceDialog=false
         alertDialog=false
+        lockDialog=false
+        if(lockEnabled || session.isEmpty())hide()
+        super.onStop()
+    }
+
+    private fun hide(signOut:Boolean=false,notice:String=""){
+        watcher?.cancel()
+        authentication?.cancel()
+        appearanceDialog=false
+        alertDialog=false
+        lockDialog=false
         val old=session
+        val forget=signOut || phone?.biometric!=true
         session=""
+        phone=null
         generation++
         pending?.cancel()
         snapshot=""
         next=0
         lockedEpoch++
-        ui=ReaderState()
-        if(old.isNotEmpty()) closeSession(old)
+        ui=ReaderState(notice=notice)
+        if(signOut)PhoneKey.forget(this)
+        canResume=PhoneKey.remembered(this)
+        checking=!entered
+        val app=applicationContext
+        if(old.isNotEmpty() || signOut) Thread {
+            if(old.isNotEmpty())runCatching { if(forget)Relay.logout(old) else Relay.pause(old) }
+            if(signOut)runCatching { MailAlerts.disable(app) }
+        }.start()
     }
-    private fun closeSession(token:String) {
-        Thread { runCatching { Relay.logout(token) } }.start()
+
+    private fun activate(token:String,key:PhoneKey,preserve:Boolean=false){
+        session=token
+        phone=key
+        lockEnabled=key.locked
+        canResume=PhoneKey.remembered(this)
+        checking=false
+        expiry=SystemClock.elapsedRealtime()+15*60*1000
+        if(preserve && ui.busy) {
+            pending?.cancel()
+            ui=ui.copy(busy=false)
+        }
+        if(!preserve || (ui.screen=="inbox" && ui.rows.size<=30))load("inbox")
+        watch(token)
     }
-    private fun login(password:String,code:String){
-        if(ui.busy || password.isEmpty()) return
-        ui=ui.copy(busy=true,notice="")
-        val turn=++generation
-        // A lock during login must also revoke a late-issued credential.
-        Thread {
-            val result=runCatching { Relay.login(password,code) }
-            runOnUiThread {
-                if(turn!=generation || isDestroyed || isFinishing) {
-                    result.getOrNull()?.let(::closeSession)
-                } else {
-                    result.onSuccess {
-                        session=it
-                        expiry=SystemClock.elapsedRealtime()+15*60*1000
-                        load("inbox")
-                        watch(it)
-                    }.onFailure {
-                        ui=ui.copy(busy=false,notice=when((it as? RelayError)?.status) {
-                            401 -> "Sign-in declined. Check your password and verification code."
-                            428 -> "Enter your authenticator or recovery code."
-                            429 -> "Too many attempts. Try again in a minute."
-                            else -> "Cannot establish a trusted connection to the relay."
-                        })
+
+    private fun reopen(){
+        if(!entered || authentication?.isActive==true)return
+        checking=true
+        val old=session
+        authentication=lifecycleScope.launch {
+            try {
+                if(old.isNotEmpty() && SystemClock.elapsedRealtime()<expiry){
+                    // The relay may reach its token deadline before the phone.
+                    // Try a fresh device proof before asking for credentials.
+                    val valid=try { withContext(Dispatchers.IO){ Relay.status(old) };true }
+                        catch(e:RelayError){if(e.status!=401)throw e else false}
+                    if(valid){
+                        checking=false
+                        if(!ui.busy && ui.screen=="inbox" && ui.rows.size<=30)load("inbox")
+                        watch(old)
+                        return@launch
                     }
                 }
+                val key=phone ?: withContext(Dispatchers.IO){PhoneKey.restore(applicationContext)}
+                    ?:throw IllegalStateException()
+                val token=key.resume(this@MainActivity)
+                if(entered)activate(token,key,old.isNotEmpty())
+            } catch(e:CancellationException){throw e}
+            catch(e:Exception){
+                val refused=(e as? RelayError)?.status in listOf(401,403)
+                if(refused)PhoneKey.forget(this@MainActivity)
+                val message=when {
+                    refused -> "This session ended. Sign in again."
+                    e is UnlockDismissed -> "Use your fingerprint, face or owner password."
+                    else -> "Could not resume this device. Retry or sign in."
+                }
+                // Network failure is not a sign-out. Keep the device key for retry.
+                session=""
+                hide(notice=message)
             }
-        }.start()
+        }
+    }
+
+    private fun login(password:String,code:String){
+        if(ui.busy || checking || password.isEmpty() || authentication?.isActive==true)return
+        ui=ui.copy(busy=true,notice="")
+        val app=applicationContext
+        authentication=lifecycleScope.launch {
+            try {
+                val key=withContext(Dispatchers.IO){PhoneKey.forLogin(app,lockEnabled)}
+                val token=withContext(Dispatchers.IO){Relay.enroll(password,code,key)}
+                withContext(Dispatchers.IO){key.remember(app)}
+                if(entered)activate(token,key)
+            }catch(e:CancellationException){throw e}
+            catch(e:Exception){
+                ui=ui.copy(busy=false,notice=when((e as? RelayError)?.status) {
+                    401 -> "Sign-in declined. Check your password and verification code."
+                    428 -> "Enter your authenticator or recovery code."
+                    429 -> "Too many attempts. Try again in a minute."
+                    else -> "Cannot establish a trusted connection to the relay."
+                })
+            }
+        }
+    }
+
+    private fun changeLock(enabled:Boolean){
+        val current=phone ?:return
+        if(changingLock || enabled==lockEnabled || authentication?.isActive==true)return
+        changingLock=true
+        authentication=lifecycleScope.launch {
+            try {
+                val next=withContext(Dispatchers.IO){PhoneKey.create(applicationContext,enabled)}
+                val token=current.resume(this@MainActivity,next)
+                if(entered)activate(token,next,true)
+            }catch(e:CancellationException){throw e}
+            catch(e:Exception) {
+                lockDialog=false
+                ui=ui.copy(notice=if(e is UnlockDismissed)"App lock unchanged." else "Could not change app lock. Sign in again and retry.")
+            }finally{changingLock=false}
+        }
+    }
+
+    private fun expired(){
+        if(!lockEnabled && phone!=null)reopen() else hide()
     }
 
     private fun load(screen:String,term:String="",folderName:String="",id:String="",more:Boolean=false){
@@ -247,7 +371,7 @@ class MainActivity: ComponentActivity() {
             catch(e:Exception) {
                 if(turn!=generation||current!=session)return@launch
                 when((e as? RelayError)?.status){
-                    401,403 -> lock()
+                    401,403 -> if(!changingLock)expired()
                     404,409 -> {
                         snapshot="";next=0
                         ui=ReaderState(notice="Mailbox changed or unavailable. Refresh to load the latest mail.")
@@ -259,10 +383,11 @@ class MainActivity: ComponentActivity() {
     }
     private fun action(kind:String,value:String){
         if(session.isEmpty())return
-        if(SystemClock.elapsedRealtime()>=expiry){lock();return}
+        if(SystemClock.elapsedRealtime()>=expiry){expired();return}
         when(kind){
             "alerts" -> if(!changingAlerts)alertDialog=true
-            "lock" -> lock()
+            "lock" -> lockDialog=true
+            "lockNow" -> if(lockEnabled)hide()
             "theme" -> appearanceDialog=true
             "refresh" -> load(ui.screen,ui.query,ui.folder)
             "more" -> if(!ui.busy && ui.more)load(ui.screen,ui.query,ui.folder,more=true)
@@ -273,7 +398,7 @@ class MainActivity: ComponentActivity() {
             "back" -> when(ui.screen){
                 "detail" -> ui=ui.copy(screen=previous,detail=null,notice="")
                 "folder" -> load("folders")
-                "inbox" -> lock()
+                "inbox" -> moveTaskToBack(true)
                 else -> load("inbox")
             }
             "copy" -> if(value.isNotBlank()&&
@@ -294,7 +419,7 @@ class MainActivity: ComponentActivity() {
 }
 
 @Composable
-private fun SignIn(busy:Boolean,notice:String,submit:(String,String)->Unit,appearance:()->Unit){
+private fun SignIn(busy:Boolean,notice:String,locked:Boolean,remembered:Boolean,resume:()->Unit,submit:(String,String)->Unit,appearance:()->Unit){
     var pass by remember {mutableStateOf("")}
     var code by remember {mutableStateOf("")}
     val keyboard=LocalSoftwareKeyboardController.current
@@ -307,6 +432,11 @@ private fun SignIn(busy:Boolean,notice:String,submit:(String,String)->Unit,appea
             }
             Text("Private reader",style=MaterialTheme.typography.titleLarge)
             Text(BuildConfig.ORIGIN)
+            if(remembered) {
+                FilledTonalButton(onClick=resume,enabled=!busy,modifier=Modifier.fillMaxWidth()){
+                    Text(if(locked)"Use fingerprint or face" else "Retry connection")
+                }
+            }
             OutlinedTextField(pass,{pass=it},Modifier.fillMaxWidth(),enabled=!busy,singleLine=true,
                 label={Text("Owner password")},visualTransformation=PasswordVisualTransformation(),
                 keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Password))
@@ -318,7 +448,7 @@ private fun SignIn(busy:Boolean,notice:String,submit:(String,String)->Unit,appea
                 modifier=Modifier.fillMaxWidth().height(52.dp)){
                 Text(if(busy)"Signing in…" else "Unlock")
             }
-            Text("Read-only access. Switching apps locks your mail.",style=MaterialTheme.typography.bodyMedium)
+            Text(if(locked)"App lock is on. Leaving the app hides your mail." else "This phone stays signed in. Turn on App lock to lock when you leave.",style=MaterialTheme.typography.bodyMedium)
         }
     }
 }

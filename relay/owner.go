@@ -24,6 +24,7 @@ const (
 type ownerSession struct {
 	readerOnly      bool
 	alerts          *alertState
+	device          *readerDevice
 	channel         *privateChannel
 	started         time.Time
 	label           string
@@ -176,6 +177,27 @@ func (s *relay) issueOwnerSession(w http.ResponseWriter, r *http.Request, key [3
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	entry := &ownerSession{readerOnly: readerOnly, label: deviceLabel(r), started: now, id: hex.EncodeToString(id[:]), until: now.Add(sessionIdle), hardStop: now.Add(sessionLifetime), ctx: ctx, cancel: cancel}
+	if readerOnly {
+		if public := r.Header.Get("X-Reader-Key"); public != "" {
+			// Only password + any required second factor can enroll a new device.
+			device := newReaderDevice(public, now)
+			if device == nil {
+				cancel()
+				a.mu.Unlock()
+				w.WriteHeader(400)
+				return
+			}
+			if existing, _ := a.findDevice(device.id); existing != nil {
+				a.revoke(existing.digest)
+			}
+			device.digest = digest
+			entry.device = device
+			entry.label = readerLabel
+			entry.hardStop = now.Add(readerDeviceLifetime)
+			entry.until = entry.hardStop
+			w.Header().Set("X-Reader-Device", device.id)
+		}
+	}
 	a.active[digest] = entry
 	a.schedule(digest, entry)
 	a.mu.Unlock()

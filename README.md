@@ -14,7 +14,7 @@ A supplier changes a quote. On desktop, the summary shows the new price and the 
 
 ### Android reader
 
-The [native Android reader](apps/mailcraft-personal/README.md) is a read-only preview for the Personal Mail Go relay. Read important mail, check a deadline, search across filed mail or copy a recent code. Switching away locks the reader. Enable the bell for battery-conscious background checks and a private new-mail notification that hides message details. These screens were rendered by Jetpack Compose on an ARM64 emulator.
+The [native Android reader](apps/mailcraft-personal/README.md) is a read-only preview for the Personal Mail Go relay. Read important mail, check a deadline, search across filed mail or copy a recent code. Stay signed in on this phone, or enable **Lock on exit** to unlock with a supported fingerprint, face or owner sign-in. Enable the bell for battery-conscious background checks and a private new-mail notification that hides message details. These screens were rendered by Jetpack Compose on an ARM64 emulator.
 
 | Inbox and deadlines | Summary and original | Search | Verification codes |
 |:---:|:---:|:---:|:---:|

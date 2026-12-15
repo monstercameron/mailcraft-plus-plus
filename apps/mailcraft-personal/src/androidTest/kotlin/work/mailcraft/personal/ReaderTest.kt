@@ -5,6 +5,7 @@ package work.mailcraft.personal
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.Context
 import android.security.NetworkSecurityPolicy
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -21,6 +22,19 @@ class ReaderTest {
     private val fixture="sample-only-reader-fixture"
     private fun show(selector:BySelector):UiObject2 =
         device.wait(Until.findObject(selector),10000L) ?: throw AssertionError("Missing $selector")
+    @org.junit.Before fun freshDevice() {
+        PhoneKey.forget(context)
+        context.getSharedPreferences("reader_device",Context.MODE_PRIVATE).edit().clear().commit()
+    }
+
+    private fun enableLock(){
+        show(By.text("Lock off")).click()
+        show(By.text("Lock on exit")).click()
+        show(By.text("Lock now").enabled(true))
+        show(By.text("Done").enabled(true)).click()
+        show(By.text("Lock on"))
+    }
+
     private fun start(): MainActivity {
         val activity=inst.startActivitySync(Intent(context,MainActivity::class.java).addFlags(
             Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)) as MainActivity
@@ -81,7 +95,8 @@ class ReaderTest {
             night("yes")
             show(By.desc("Appearance, Light"))
             assertBars(true)
-            show(By.text("Lock")).click()
+            show(By.text("Lock off")).click()
+            show(By.text("Sign out")).click()
             show(By.text("Unlock"))
             show(By.desc("Appearance, Light"))
             start()
@@ -116,7 +131,9 @@ class ReaderTest {
         show(By.text("PRIVATE FOLDERS"))
         show(By.text("Travel")).click()
         show(By.descContains("Travel receipt"))
-        show(By.text("Lock")).click()
+        enableLock()
+        show(By.text("Lock on")).click()
+        show(By.text("Lock now")).click()
         show(By.text("Unlock"))
         assertFalse(device.hasObject(By.descContains("Travel receipt")))
     }
@@ -133,11 +150,66 @@ class ReaderTest {
         assertTrue(cm?.primaryClip?.getItemAt(0)?.text?.toString()=="003971")
         cm?.clearPrimaryClip()
         assertFalse(device.hasObject(By.textContains("812934")))
+        enableLock()
         device.pressHome()
         device.wait(Until.gone(By.text("1 recent code")),5000)
         context.startActivity(Intent(context,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         show(By.text("Unlock"))
         assertFalse(device.hasObject(By.text("1 recent code")))
+    }
+
+    @Test fun rememberOnlyOnThisPhone(){
+        start()
+        signIn()
+        show(By.text("Lock off"))
+        assertTrue(PhoneKey.remembered(context))
+        assertFalse(PhoneKey.lockEnabled(context))
+        show(By.descContains("Revised vendor quote")).click()
+        show(By.text("SUMMARY"))
+        device.pressHome()
+        device.wait(Until.gone(By.text("SUMMARY")),5000)
+        context.startActivity(Intent(context,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        show(By.text("SUMMARY"))
+        inst.startActivitySync(Intent(context,MainActivity::class.java).addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+        show(By.descContains("Revised vendor quote"))
+        show(By.text("Lock off")).click()
+        assertFalse(device.hasObject(By.text("Lock now")))
+        show(By.text("Sign out")).click()
+        show(By.text("Unlock"))
+        assertFalse(PhoneKey.remembered(context))
+        start()
+    }
+
+    // Run only on a dedicated test emulator with a synthetic enrolled finger.
+    // Supply -e biometric true and simulate a touch at each positive prompt.
+    @Test fun enrolledDeviceSignature(){
+        org.junit.Assume.assumeTrue(InstrumentationRegistry.getArguments().getString("biometric")=="true")
+        assertTrue(PhoneKey.canScan(context))
+        start()
+        signIn()
+        enableLock()
+        assertTrue(PhoneKey.remembered(context))
+        device.pressHome()
+        device.wait(Until.gone(By.text("Lock on")),5000)
+        context.startActivity(Intent(context,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        show(By.text("Cancel")).click()
+        show(By.text("Unlock"))
+        assertFalse(device.hasObject(By.descContains("Revised vendor quote")))
+        show(By.text("Use fingerprint or face")).click()
+        assertTrue(device.wait(Until.hasObject(By.descContains("Revised vendor quote")),45000))
+        show(By.text("Lock on")).click()
+        show(By.text("Lock on exit")).click()
+        assertTrue(device.wait(Until.hasObject(By.text("Done").enabled(true)),45000))
+        show(By.text("Done")).click()
+        show(By.text("Lock off"))
+        assertFalse(PhoneKey.lockEnabled(context))
+        inst.startActivitySync(Intent(context,MainActivity::class.java).addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+        show(By.descContains("Revised vendor quote"))
+        show(By.text("Lock off")).click()
+        show(By.text("Sign out")).click()
+        show(By.text("Unlock"))
     }
 
     @Test fun privateBackgroundAlerts(){
@@ -176,8 +248,7 @@ class ReaderTest {
                 assertEquals(posted.postTime,active().single().postTime)
             }
             context.startActivity(Intent(context,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            show(By.text("Unlock"))
-            signIn()
+            show(By.descContains("Revised vendor quote"))
             show(By.desc("Mail alerts on")).click()
             show(By.text("Turn off")).click()
             show(By.desc("Mail alerts off"))

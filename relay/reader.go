@@ -52,7 +52,15 @@ func (s *relay) reader(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(400)
 			return
 		}
+		if keys := r.Header.Values("X-Reader-Key"); len(keys) > 1 || (len(keys) == 1 && parseReaderKey(keys[0]) == nil) {
+			w.WriteHeader(400)
+			return
+		}
 		s.login(w, r, [32]byte{})
+		return
+	}
+	if path == "/reader/v1/challenge" || path == "/reader/v1/resume" {
+		s.resumeReader(w, r)
 		return
 	}
 	value, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -73,6 +81,11 @@ func (s *relay) reader(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(401)
 		return
 	}
+	if entry.device != nil && !time.Now().Before(entry.device.accessUntil) {
+		a.mu.Unlock()
+		w.WriteHeader(401)
+		return
+	}
 	if path == "/reader/v1/logout" {
 		a.revoke(digest)
 		a.mu.Unlock()
@@ -85,6 +98,12 @@ func (s *relay) reader(w http.ResponseWriter, r *http.Request) {
 	if entry.alerts != nil || path == "/reader/v1/alerts" || path == "/reader/v1/arrival" {
 		defer a.mu.Unlock()
 		a.alertRoute(w, path, entry, mark)
+		return
+	}
+	if path == "/reader/v1/pause" && entry.device != nil {
+		entry.device.accessUntil = time.Time{}
+		a.mu.Unlock()
+		w.WriteHeader(204)
 		return
 	}
 	a.mu.Unlock()
@@ -132,7 +151,7 @@ func (s *relay) reader(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.mu.Lock()
-	live := a.active[digest] == entry && time.Now().Before(entry.until)
+	live := a.active[digest] == entry && time.Now().Before(entry.until) && (entry.device == nil || time.Now().Before(entry.device.accessUntil))
 	a.mu.Unlock()
 	if !live {
 		w.WriteHeader(401)

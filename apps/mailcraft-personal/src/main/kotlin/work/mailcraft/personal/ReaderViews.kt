@@ -456,6 +456,7 @@ private fun ReaderTopBar(
                 )
 
                 LockPillButton(
+                    enabled = state.lockEnabled,
                     palette = palette,
                     onClick = { action("lock", "") },
                 )
@@ -490,6 +491,7 @@ private fun ReaderTopBar(
 
 @Composable
 private fun LockPillButton(
+    enabled: Boolean,
     palette: ReaderPalette,
     onClick: () -> Unit,
 ) {
@@ -498,7 +500,7 @@ private fun LockPillButton(
             .sizeIn(minHeight = 48.dp)
             .clickable(
                 role = Role.Button,
-                onClickLabel = "Lock app",
+                onClickLabel = "App lock settings",
                 onClick = onClick,
             )
             .padding(horizontal = 2.dp, vertical = 6.dp),
@@ -520,7 +522,7 @@ private fun LockPillButton(
                 size = 15.dp,
             )
             Text(
-                text = "Lock",
+                text = if (enabled) "Lock on" else "Lock off",
                 style = MaterialTheme.typography.labelMedium,
                 color = palette.inkSecondary,
                 maxLines = 1,
@@ -1342,13 +1344,13 @@ private fun CodesContent(
                     color = palette.inkMuted,
                 )
             }
-            Text(
+            if (state.lockEnabled) Text(
                 text = "Lock now",
                 style = MaterialTheme.typography.labelMedium,
                 color = palette.accent,
                 modifier = Modifier
                     .clip(RoundedCornerShape(6.dp))
-                    .clickable(role = Role.Button) { action("lock", "") }
+                    .clickable(role = Role.Button) { action("lockNow", "") }
                     .padding(horizontal = 8.dp, vertical = 4.dp),
             )
         }
@@ -1702,8 +1704,8 @@ private fun FoldersContent(
             PlainListRow(
                 glyph = LineGlyph.Lock,
                 glyphTint = palette.accent,
-                title = "Lock now",
-                subtitle = "Hide verification codes immediately",
+                title = "App lock",
+                subtitle = if (state.lockEnabled) "Lock when leaving the app" else "Stay signed in on this phone",
                 trailingText = null,
                 showChevron = true,
                 palette = palette,
