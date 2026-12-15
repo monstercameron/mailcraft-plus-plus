@@ -56,6 +56,10 @@ func (g *gmailSync) progress() progress {
 	return p
 }
 func (g *gmailSync) serveEvents(out http.ResponseWriter, r *http.Request) {
+	g.streamEvents(out, r, time.Minute)
+}
+
+func (g *gmailSync) streamEvents(out http.ResponseWriter, r *http.Request, heartbeat time.Duration) {
 	changes, unsubscribe := g.events.subscribe()
 	if changes == nil {
 		out.WriteHeader(http.StatusTooManyRequests)
@@ -70,21 +74,17 @@ func (g *gmailSync) serveEvents(out http.ResponseWriter, r *http.Request) {
 	ctx := ws.CloseRead(r.Context())
 	ping := time.NewTicker(20 * time.Second)
 	defer ping.Stop()
+	// Protocol pings are invisible to browser JavaScript. Repeat the small
+	// status snapshot so the WASM client can identify a stalled connection.
+	// This does not open an IMAP connection or renew the owner's session.
+	pulse := time.NewTicker(heartbeat)
+	defer pulse.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-changes:
-			raw, err := json.Marshal(g.progress())
-			if err != nil {
-				return
-			}
-			write, cancel := context.WithTimeout(ctx, 5*time.Second)
-			err = ws.Write(write, websocket.MessageText, raw)
-			cancel()
-			if err != nil {
-				return
-			}
+		case <-pulse.C:
 		case <-ping.C:
 			probe, cancel := context.WithTimeout(ctx, 10*time.Second)
 			err := ws.Ping(probe)
@@ -92,6 +92,17 @@ func (g *gmailSync) serveEvents(out http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return
 			}
+			continue
+		}
+		raw, err := json.Marshal(g.progress())
+		if err != nil {
+			return
+		}
+		write, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err = ws.Write(write, websocket.MessageText, raw)
+		cancel()
+		if err != nil {
+			return
 		}
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"github.com/coder/websocket"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -102,5 +103,28 @@ func TestAutomaticReviewLockedToLuna(t *testing.T) {
 	s.llmModel = defaultMailModel
 	if _, code = s.mailModelRequest([]byte(in)); code != 422 {
 		t.Fatal("automatic review routed to custom endpoint")
+	}
+}
+
+func TestQuietInboxHeartbeat(t *testing.T) {
+	var g gmailSync
+	g.run = &worker{auth: login{Email: "hidden@example.org"}, report: progress{State: "Up to date", Revision: "same", Total: 3}}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		g.streamEvents(w, r, 25*time.Millisecond)
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.CloseNow()
+	for range 2 {
+		kind, b, err := ws.Read(ctx)
+		var p progress
+		if err != nil || kind != websocket.MessageText || json.Unmarshal(b, &p) != nil || p.Revision != "same" || p.Total != 3 || strings.Contains(string(b), "hidden") {
+			t.Fatal("missing or invalid quiet-inbox status", err)
+		}
 	}
 }

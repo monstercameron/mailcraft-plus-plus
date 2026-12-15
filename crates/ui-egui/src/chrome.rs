@@ -403,6 +403,39 @@ pub fn title_bar(app: &mut MailApp, ui: &mut Ui) {
                             ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique(action), true));
                         }
                     }
+                    let (awake, limited) = ui.ctx().data(|d| d.get_temp::<(bool, bool)>(egui::Id::unique("awake-state"))).unwrap_or_default();
+                    let (label, tip) = if limited {
+                        ("Tab only", "Mail stays unlocked while visible. Your browser may let the screen sleep. Click to turn off.")
+                    } else if awake {
+                        ("Awake", "Stay awake is on. Click to restore normal screen and idle settings.")
+                    } else {
+                        (
+                            "Stay awake",
+                            "Keep this screen awake and mail unlocked while visible, up to the session limit. Use only on a private device.",
+                        )
+                    };
+                    let font = medium(11.5);
+                    let width = if full.width() >= 820.0 { 98.0 } else { QAT_BUTTON };
+                    let (rect, response) = ui.allocate_exact_size(vec2(width, QAT_BUTTON.min(ui.available_height())), Sense::click());
+                    if awake || response.hovered() {
+                        ui.painter().rect_filled(rect, 5.0, if awake { t.pressed } else { t.hover });
+                    }
+                    let ink = if awake { t.accent_text } else { t.icon };
+                    let center = pos2(rect.left() + 14., rect.center().y);
+                    let pen = Stroke::new(1.35, ink);
+                    ui.painter().circle_stroke(center, 3.6, pen);
+                    for i in 0..8 {
+                        let ray = egui::Vec2::angled(std::f32::consts::FRAC_PI_4 * i as f32);
+                        ui.painter().line_segment([center + ray * 5.4, center + ray * 7.7], pen);
+                    }
+                    if width > QAT_BUTTON {
+                        ui.painter().text(center + vec2(14., 0.), Align2::LEFT_CENTER, label, font, ink);
+                    }
+                    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, awake, "Stay awake"));
+                    if response.on_hover_text(tip).clicked() {
+                        crate::mail_view::summary_hover::reset(ui.ctx());
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("toggle-awake"), true));
+                    }
                 }
                 qat_end = ui.min_rect().max.x;
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

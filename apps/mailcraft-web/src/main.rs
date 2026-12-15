@@ -53,6 +53,8 @@ mod translation_tests;
 #[cfg(target_arch = "wasm32")]
 mod assistant;
 #[cfg(target_arch = "wasm32")]
+mod awake;
+#[cfg(target_arch = "wasm32")]
 mod cache_events;
 #[cfg(target_arch = "wasm32")]
 mod category_wizard;
@@ -62,6 +64,8 @@ mod fetch;
 mod jmap;
 #[cfg(target_arch = "wasm32")]
 mod list_summaries;
+#[cfg(target_arch = "wasm32")]
+mod live_inbox;
 #[cfg(target_arch = "wasm32")]
 mod mirror;
 #[cfg(target_arch = "wasm32")]

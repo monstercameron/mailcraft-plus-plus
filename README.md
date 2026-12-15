@@ -144,6 +144,7 @@ We kept the Rust mail engine, command ribbon, reading pane and rule system. We a
 - **The same setup on another computer.** Sign in to the same server and your last saved theme, layout, Summary toggle, junk settings, categories and Jev refinements follow you. Wait for **Encrypted · Saved** before switching devices.
 - **Lock the tab.** On a password-protected server, click the padlock when you step away. The server ends access after 15 minutes of inactivity or eight hours from sign-in. [How locking works](PERSONAL-MAIL.md#locking-the-screen)
 - **Live updates.** Go checks Gmail about every five minutes, or sooner with **Sync Inbox**, and pushes changes to the open app over a WebSocket. Go can keep syncing with the browser closed. Jev catches up when you return.
+- **Stay awake.** On a private device, click the sun beside the web app's padlock to keep the visible inbox unlocked for up to eight hours from sign-in. **Tab only** means the screen may still sleep. MailCraft checks for missed messages when the tab returns or the connection recovers.
 - **Background filing.** Up to ten Jev requests run concurrently. Each has a 30-second timeout. Failed incoming jobs retry after 3, 9, 27 seconds and so on, up to a 15-minute interval. The encrypted queue survives a reload.
 - **One activity indicator per message.** Hover the spinner beside a sender to see which jobs are running, even when filtering and summarizing overlap. A quiet footer notice flags exhausted AI credits.
 
@@ -222,7 +223,7 @@ Run the focused tests with synthetic messages. See the [operator guide](PERSONAL
 
 ```sh
 (cd relay && go test ./... && go vet ./...)
-cargo test --locked -p mailcraft-web --test incoming --test message_activity --test neural_filter --test spam_filter
+cargo test --locked -p mailcraft-web --test live_inbox --test incoming --test message_activity --test neural_filter --test spam_filter
 ```
 
 Please use invented messages and example domains in issues and tests. Keep real mail, keys, login details, logs and personal screenshots out of the repository.

@@ -268,7 +268,7 @@ impl Monitor {
         }
         if let Some(feed) = &mut self.feed {
             let initial = !feed.ready;
-            if let Some(status) = feed.take() {
+            if let Some(status) = feed.take(now) {
                 self.wake_filter |= initial || status.revision != self.progress.revision;
                 self.progress = status;
                 self.delay = 0.;
@@ -280,10 +280,11 @@ impl Monitor {
                 self.delay = (self.delay * 2.).clamp(1000., 30000.);
                 self.reconnect = now + self.delay;
             } else {
-                if initial {
-                    ctx.request_repaint_after(std::time::Duration::from_secs(10));
+                // Check again even when no input or message wakes the canvas.
+                ctx.request_repaint_after(std::time::Duration::from_secs(if feed.ready { 30 } else { 10 }));
+                if feed.ready || (self.pending.is_none() && self.delay == 0.) {
+                    return;
                 }
-                return;
             }
         }
         // A proxy that blocks upgrades can still use the same HTTP status contract.
@@ -359,6 +360,16 @@ impl Monitor {
             self.check = None;
             self.reconnect = 0.;
             return;
+        }
+        if crate::screen_lock::take_refresh() {
+            // Discard pre-sleep replies and subscribe to the latest committed snapshot.
+            self.feed = None;
+            self.pending = None;
+            self.check = None;
+            self.reconnect = 0.;
+            self.delay = 0.;
+            self.progress = Status::default();
+            self.force_refresh();
         }
         self.events(ctx, now);
         if let Some(answer) = self.check.as_ref().map(|c| c.rx.try_recv())

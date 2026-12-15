@@ -10,7 +10,7 @@ pub struct Feed {
     socket: WebSocket,
     latest: Rc<Cell<Option<Status>>>,
     closed: Rc<Cell<bool>>,
-    started: f64,
+    last: f64,
     pub ready: bool,
     _message: Closure<dyn FnMut(MessageEvent)>,
     _close: Closure<dyn FnMut(web_sys::Event)>,
@@ -41,15 +41,18 @@ impl Feed {
         socket.set_onmessage(Some(message.as_ref().unchecked_ref()));
         socket.set_onclose(Some(close.as_ref().unchecked_ref()));
         socket.set_onerror(Some(close.as_ref().unchecked_ref()));
-        Some(Self { socket, started: now, latest, closed, ready: false, _message: message, _close: close })
+        Some(Self { socket, last: now, latest, closed, ready: false, _message: message, _close: close })
     }
-    pub fn take(&mut self) -> Option<Status> {
+    pub fn take(&mut self, now: f64) -> Option<Status> {
         let value = self.latest.take();
-        self.ready |= value.is_some();
+        if value.is_some() {
+            self.last = now;
+            self.ready = true;
+        }
         value
     }
     pub fn disconnected(&self, now: f64) -> bool {
-        self.closed.get() || (!self.ready && now - self.started >= 10000.)
+        self.closed.get() || crate::live_inbox::stale(now, self.last, self.ready)
     }
 }
 impl Drop for Feed {

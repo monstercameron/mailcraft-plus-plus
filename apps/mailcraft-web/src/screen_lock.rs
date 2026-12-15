@@ -24,6 +24,8 @@ struct Status {
 
 thread_local! {
     static SESSION: RefCell<Option<Status>> = const { RefCell::new(None) };
+    static REFRESH: Cell<bool> = const { Cell::new(false) };
+    static WAITING: Cell<bool> = const { Cell::new(false) };
     static HARD_STOP:Cell<f64>=const {Cell::new(0.)};
     static DEADLINE: Cell<f64> = const { Cell::new(0.) };
     static NEXT_CHECK: Cell<f64> = const { Cell::new(0.) };
@@ -57,12 +59,29 @@ pub fn covered() -> bool {
     COVERED.get()
 }
 
+pub fn active() -> bool {
+    visible() && !covered() && !LOCKED.get()
+}
+
+pub fn repaint() {
+    REPAINT.with_borrow(|r| {
+        if let Some(ctx) = r {
+            ctx.request_repaint()
+        }
+    });
+}
+
+pub fn take_refresh() -> bool {
+    REFRESH.replace(false)
+}
+
 fn hidden(id: &str, hide: bool) {
     if let Some(el) = element(id) {
         let _ = if hide { el.set_attribute("hidden", "") } else { el.remove_attribute("hidden") };
     }
 }
 fn shield(text: &str, unlock: bool) {
+    crate::awake::pause();
     COVERED.set(true);
     if let Some(el) = element("mailcraft_workspace") {
         let _ = el.set_attribute("inert", "");
@@ -88,11 +107,8 @@ fn reveal() {
     }
     hidden("mailcraft_shield", true);
     COVERED.set(false);
-    REPAINT.with_borrow(|r| {
-        if let Some(ctx) = r {
-            ctx.request_repaint()
-        }
-    });
+    crate::awake::resume();
+    repaint();
 }
 fn next_generation() -> u64 {
     let next = GENERATION.get().wrapping_add(1);
@@ -127,19 +143,31 @@ async fn request(path: &str, body: Option<String>) -> Result<(Response, crate::f
     Ok((response, timeout))
 }
 
-async fn status() -> Result<Status, ()> {
-    let (r, _guard) = request("/session/status", None).await?;
+enum CheckError {
+    Disconnected,
+    Denied,
+}
+impl From<()> for CheckError {
+    fn from(_: ()) -> Self {
+        Self::Denied
+    }
+}
+async fn status() -> Result<Status, CheckError> {
+    let (r, _guard) = request("/session/status", None).await.map_err(|_| CheckError::Disconnected)?;
     if r.status() == 404 && local() {
         // Also work against a running pre-auth preview during local upgrades.
         return Ok(Status { lockable: false, session_id: String::new(), idle_remaining_seconds: 0, idle_seconds: 0, absolute_remaining_seconds: 0 });
     }
+    if r.status() >= 500 || r.status() == 429 {
+        return Err(CheckError::Disconnected);
+    }
     if r.status() != 200 {
-        return Err(());
+        return Err(CheckError::Denied);
     }
     let bytes = crate::fetch::body(&r, 2048).await.map_err(|_| ())?;
     let state: Status = serde_json::from_slice(&bytes).map_err(|_| ())?;
     if (state.lockable && (state.session_id.is_empty() || state.idle_seconds == 0)) || (!state.lockable && !local()) {
-        return Err(());
+        return Err(CheckError::Denied);
     }
     Ok(state)
 }
@@ -153,6 +181,7 @@ fn local() -> bool {
             .is_some_and(|s| s == "localhost" || s.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
 }
 fn remember(s: Status) {
+    WAITING.set(false);
     HARD_STOP.set(now() + 1000. * f64::from(s.absolute_remaining_seconds));
     DEADLINE.set((now() + 1000. * f64::from(s.idle_remaining_seconds.min(s.idle_seconds))).min(HARD_STOP.get()));
     NEXT_CHECK.set(now() + 30000.);
@@ -195,8 +224,10 @@ fn lock() {
     if !protected() || LOCKED.replace(true) {
         return;
     }
+    REFRESH.set(true);
+    crate::awake::stop();
     next_generation();
-    shield("Locking Personal Mailâ€¦", false);
+    shield("Locking Personal Mail…", false);
     REVOCATION_DUE.set(true);
     // Notify sibling tabs immediately. The marker contains no credentials or mail.
     if let Some(store) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
@@ -223,7 +254,7 @@ fn unlock() {
         })
         .unwrap_or_default();
     AUTHORIZING.set(true);
-    shield("Unlockingâ€¦", false);
+    shield("Unlocking…", false);
     spawn_local(async move {
         let body = serde_json::json!({"password":value,"code":code}).to_string();
         let result = request("/session/login", Some(body)).await;
@@ -253,39 +284,64 @@ fn unlock() {
     });
 }
 
+// Changes to visibility never authenticate a session. A temporarily
+// unreachable server keeps the mail covered until that same session is verified.
 fn check() {
     if !protected() || LOCKED.get() || !visible() {
         return;
     }
-    if now() >= DEADLINE.get() {
+    if now() >= HARD_STOP.get() {
         lock();
         return;
     }
     let generation = next_generation();
-    shield("Checking your sessionâ€¦", false);
+    WAITING.set(false);
+    shield("Checking your session…", false);
+    probe(generation, true);
+}
+
+fn probe(generation: u64, returning: bool) {
     spawn_local(async move {
         let result = status().await;
         if generation != GENERATION.get() || LOCKED.get() {
             return;
         }
-        if let Ok(s) = result
-            && SESSION.with_borrow(|prior| prior.as_ref().is_some_and(|v| v.session_id == s.session_id))
-        {
-            remember(s);
-            reveal();
-        } else {
-            lock();
+        match result {
+            Ok(s) if SESSION.with_borrow(|prior| prior.as_ref().is_some_and(|v| v.session_id == s.session_id)) => {
+                if returning {
+                    remember(s);
+                    reveal();
+                } else {
+                    // Another visible tab can share this session. Never revoke
+                    // it just because a different tab has an old idle deadline.
+                    let until = now() + f64::from(s.idle_remaining_seconds) * 1000.;
+                    DEADLINE.set(DEADLINE.get().max(until).min(HARD_STOP.get()));
+                }
+            }
+            Err(CheckError::Disconnected) if now() < DEADLINE.get() => {
+                WAITING.set(true);
+                REFRESH.set(true);
+                NEXT_CHECK.set(now() + 5_000.);
+                shield("Mail hidden. Waiting to reconnect…", false);
+            }
+            _ => lock(),
         }
     });
 }
 
 fn activity(event: Event) {
-    if !event.is_trusted() || !protected() || covered() || !visible() {
+    if event.is_trusted() {
+        touch();
+    }
+}
+
+fn touch() {
+    if !protected() || !active() {
         return;
     }
     let at = now();
     if at >= DEADLINE.get() {
-        lock();
+        check();
         return;
     }
     if at < NEXT_TOUCH.get() {
@@ -303,7 +359,7 @@ fn activity(event: Event) {
                 DEADLINE.set((at + f64::from(ttl) * 1000.).min(HARD_STOP.get()));
             }
         } else {
-            lock();
+            check();
         }
     });
 }
@@ -314,10 +370,51 @@ fn listen(target: &EventTarget, name: &str, callback: impl FnMut(Event) + 'stati
     Ok(())
 }
 
+fn suspend() {
+    REFRESH.set(true);
+    if !protected() {
+        crate::awake::pause();
+    } else if !LOCKED.get() {
+        shield("Checking your session…", false);
+    }
+}
+
+fn resume() {
+    REFRESH.set(true);
+    if !visible() || LOCKED.get() {
+        return;
+    }
+    if protected() {
+        check();
+    } else {
+        crate::awake::resume();
+        repaint();
+    }
+}
+
 pub async fn install() -> Result<(), ()> {
     let w = web_sys::window().ok_or(())?;
     let doc = w.document().ok_or(())?;
-    let s = status().await?;
+    let s = status().await.map_err(|_| ())?;
+    listen(&doc, "visibilitychange", |_| {
+        if visible() {
+            resume();
+        } else {
+            suspend();
+        }
+    })?;
+    listen(&doc, "freeze", |_| suspend())?;
+    listen(&doc, "resume", |_| resume())?;
+    listen(&w, "pagehide", |_| suspend())?;
+    listen(&w, "pageshow", |_| {
+        if covered() || REFRESH.get() {
+            resume();
+        }
+    })?;
+    listen(&w, "online", |_| {
+        revoke();
+        resume();
+    })?;
     if !s.lockable {
         return Ok(());
     }
@@ -370,23 +467,6 @@ pub async fn install() -> Result<(), ()> {
     for name in ["pointerdown", "keydown", "wheel", "touchstart"] {
         listen(&doc, name, activity)?
     }
-    listen(&doc, "visibilitychange", |_| {
-        if visible() {
-            check()
-        } else if !LOCKED.get() {
-            shield("Checking your sessionâ€¦", false)
-        }
-    })?;
-    listen(&w, "pagehide", |_| {
-        if !LOCKED.get() {
-            shield("Checking your sessionâ€¦", false)
-        }
-    })?;
-    listen(&w, "pageshow", |_| {
-        if covered() {
-            check()
-        }
-    })?;
     listen(&w, "focus", |_| {
         if visible() && !covered() {
             check()
@@ -397,39 +477,50 @@ pub async fn install() -> Result<(), ()> {
             && s.key().as_deref() == Some("personal-mail.lock")
             && !LOCKED.replace(true)
         {
+            REFRESH.set(true);
+            crate::awake::stop();
             next_generation();
-            shield("Locking Personal Mailâ€¦", false);
+            shield("Locking Personal Mail…", false);
             REVOCATION_DUE.set(true);
             revoke();
         }
     })?;
-    listen(&w, "online", |_| revoke())?;
     let tick = Closure::<dyn FnMut()>::new(|| {
         if REVOCATION_DUE.get() && now() >= RETRY_AT.get() {
             revoke();
         }
-        // Remote revocation must hide an idle tab too. Status never extends the session.
-        if !covered() && visible() && !LOCKED.get() && now() >= NEXT_CHECK.get() {
-            NEXT_CHECK.set(now() + 30000.);
-            let generation = GENERATION.get();
-            spawn_local(async move {
-                let result = status().await;
-                if generation == GENERATION.get()
-                    && !LOCKED.get()
-                    && !result.is_ok_and(|s| SESSION.with_borrow(|old| old.as_ref().is_some_and(|v| v.session_id == s.session_id)))
-                {
-                    lock();
-                }
-            });
+        if LOCKED.get() {
+            return;
         }
-        if !LOCKED.get() && now() >= DEADLINE.get() {
+        let at = now();
+        if at >= HARD_STOP.get() || (WAITING.get() && at >= DEADLINE.get()) {
             lock();
+        } else if visible() && WAITING.get() && at >= NEXT_CHECK.get() {
+            check();
+        } else if active() {
+            crate::awake::tick();
+            if at >= DEADLINE.get() {
+                check();
+                return;
+            }
+            // Only this tab's explicit, visible opt-in renews without input.
+            // Never send a touch from a sync callback, a hidden page or a lock screen.
+            if crate::awake::enabled()
+                && SESSION
+                    .with_borrow(|s| s.as_ref().is_some_and(|s| crate::live_inbox::renewal_due(at, DEADLINE.get(), HARD_STOP.get(), s.idle_seconds)))
+            {
+                touch();
+            }
+            if at >= NEXT_CHECK.get() {
+                NEXT_CHECK.set(at + 30000.);
+                probe(GENERATION.get(), false);
+            }
         }
     });
     w.set_interval_with_callback_and_timeout_and_arguments_0(tick.as_ref().unchecked_ref(), 1000).map_err(|_| ())?;
     tick.forget();
     if !visible() {
-        shield("Checking your sessionâ€¦", false)
+        shield("Checking your session…", false)
     }
     Ok(())
 }
@@ -438,6 +529,11 @@ pub fn action(ctx: &egui::Context, app: &mut mailcraft_ui_egui::MailApp) {
     REPAINT.with_borrow_mut(|r| {
         r.get_or_insert_with(|| ctx.clone());
     });
+    if !protected() && crate::awake::enabled() && active() {
+        crate::awake::tick();
+        ctx.request_repaint_after(std::time::Duration::from_secs(5));
+    }
+    crate::awake::action(ctx, app);
     if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("personal-security"))).is_some() {
         if protected()
             && let Some(w) = web_sys::window()
@@ -457,5 +553,6 @@ pub fn action(ctx: &egui::Context, app: &mut mailcraft_ui_egui::MailApp) {
 }
 
 pub fn startup_error() {
+    crate::awake::stop();
     shield("Personal Mail stopped unexpectedly. Reload this page to reconnect.", false);
 }

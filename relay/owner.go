@@ -281,7 +281,7 @@ func (s *relay) authorize(w http.ResponseWriter, r *http.Request) (valid, handle
 	} else if generation := r.Header.Get("X-Mail-Session"); generation != "" && generation != entry.id {
 		http.Error(w, "Session changed", 409)
 	} else if path == "/session/touch" {
-		// Only explicit user input renews the idle window. Mail sync never does.
+		// The visible browser requests this for user input or explicit Stay awake. Mail sync never does.
 		entry.until = now.Add(sessionIdle)
 		if entry.until.After(entry.hardStop) {
 			entry.until = entry.hardStop
