@@ -77,7 +77,7 @@ internal fun MessageBody(detail:MailRow, fetch:suspend (String)->ByteArray? = Ma
             runCatching { document(context.applicationContext,detail) }.getOrNull()
         }
     }
-    val style=MaterialTheme.typography.bodyMedium.copy(fontSize=15.sp,lineHeight=23.sp)
+    val style=MaterialTheme.typography.bodyMedium.copy(color=MaterialTheme.colorScheme.onSurface,fontSize=15.sp,lineHeight=23.sp)
     val current=doc
     if(current==null) {
         SelectionContainer {
@@ -100,8 +100,9 @@ internal fun MessageBody(detail:MailRow, fetch:suspend (String)->ByteArray? = Ma
         }
         // The sole loading path runs only after message-specific consent. Limit
         // work to one request at a time and discard results on leaving the view.
-        LaunchedEffect(shown) {
-            if(!shown)return@LaunchedEffect
+        val active = LocalPageActive.current
+        LaunchedEffect(shown,active) {
+            if(!shown || !active)return@LaunchedEffect
             var remaining=6*1024*1024
             for(source in current.sources){
                 ensureActive()
@@ -147,7 +148,7 @@ internal fun MessageBody(detail:MailRow, fetch:suspend (String)->ByteArray? = Ma
                 }
             }
         }
-        destination?.let { target ->
+        if(active) destination?.let { target ->
             AlertDialog(onDismissRequest={destination=null},
                 title={Text("Open external link?")},
                 text={Column(Modifier.verticalScroll(rememberScrollState())){

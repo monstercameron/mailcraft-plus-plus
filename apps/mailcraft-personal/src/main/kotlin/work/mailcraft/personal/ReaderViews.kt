@@ -3,6 +3,18 @@
 
 package work.mailcraft.personal
 
+import androidx.compose.animation.*
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -280,6 +292,9 @@ fun ReaderViews(
     val nowSeconds = System.currentTimeMillis() / 1000L
     val today = currentCalendarDay(nowSeconds)
     val isDetail = state.screen == "detail"
+    val positions = remember { ListPositions() }
+    var lastTab by remember { mutableStateOf(state.screen) }
+    if (!isDetail) SideEffect { lastTab = state.screen }
 
     Box(
         modifier = Modifier
@@ -299,66 +314,72 @@ fun ReaderViews(
                 action = action,
             )
 
-            if (state.notice.isNotBlank()) {
-                NoticeBanner(
-                    notice = state.notice,
-                    palette = palette,
-                )
+            AnimatedContent(
+                targetState = state.notice,
+                transitionSpec = {
+                    (fadeIn(tween(135)) + expandVertically(tween(160), expandFrom = Alignment.Top)) togetherWith
+                        (fadeOut(tween(85)) + shrinkVertically(tween(120), shrinkTowards = Alignment.Top))
+                },
+                label = "Reader notice",
+            ) { notice ->
+                if (notice.isNotBlank()) Column { NoticeBanner(notice, palette) }
             }
 
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-            ) {
-                when (state.screen) {
-                    "detail" -> DetailContent(
-                        detail = state.detail,
-                        palette = palette,
-                        nowSeconds = nowSeconds,
-                        today = today,
-                        action = action,
-                    )
-                    "codes" -> CodesContent(
-                        state = state,
-                        palette = palette,
-                        nowSeconds = nowSeconds,
-                        action = action,
-                    )
-                    "search" -> SearchContent(
-                        state = state,
-                        palette = palette,
-                        nowSeconds = nowSeconds,
-                        today = today,
-                        action = action,
-                    )
-                    "folders" -> FoldersContent(
-                        state = state,
-                        palette = palette,
-                        action = action,
-                    )
-                    "folder" -> FolderMessagesContent(
-                        state = state,
-                        palette = palette,
-                        nowSeconds = nowSeconds,
-                        today = today,
-                        action = action,
-                    )
-                    else -> InboxListContent(
-                        state = state,
-                        palette = palette,
-                        nowSeconds = nowSeconds,
-                        today = today,
-                        action = action,
-                    )
+            CompositionLocalProvider(LocalListPositions provides positions) {
+                ReaderPages(state, action, Modifier.weight(1f).fillMaxWidth()) { page, dispatch ->
+                    when (page.screen) {
+                        "detail" -> DetailContent(
+                            detail = page.detail,
+                            palette = palette,
+                            nowSeconds = nowSeconds,
+                            today = today,
+                            action = dispatch,
+                        )
+                        "codes" -> CodesContent(
+                            state = page,
+                            palette = palette,
+                            nowSeconds = nowSeconds,
+                            action = dispatch,
+                        )
+                        "search" -> SearchContent(
+                            state = page,
+                            palette = palette,
+                            nowSeconds = nowSeconds,
+                            today = today,
+                            action = dispatch,
+                        )
+                        "folders" -> FoldersContent(
+                            state = page,
+                            palette = palette,
+                            action = dispatch,
+                        )
+                        "folder" -> FolderMessagesContent(
+                            state = page,
+                            palette = palette,
+                            nowSeconds = nowSeconds,
+                            today = today,
+                            action = dispatch,
+                        )
+                        else -> InboxListContent(
+                            state = page,
+                            palette = palette,
+                            nowSeconds = nowSeconds,
+                            today = today,
+                            action = dispatch,
+                        )
+                    }
                 }
             }
 
-            if (!isDetail) {
+            AnimatedVisibility(
+                visible = !isDetail,
+                enter = expandVertically(tween(190), expandFrom = Alignment.Bottom) + fadeIn(tween(145)),
+                exit = shrinkVertically(tween(155), shrinkTowards = Alignment.Bottom) + fadeOut(tween(90)),
+            ) {
                 ReaderBottomNav(
-                    screen = state.screen,
+                    screen = if (isDetail) lastTab else state.screen,
                     palette = palette,
-                    action = action,
+                    action = if (isDetail) { _, _ -> } else action,
                 )
             }
         }
@@ -416,12 +437,16 @@ private fun ReaderTopBar(
                     .padding(start = if (showBack) 4.dp else 14.dp, end = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (showBack) {
+                AnimatedVisibility(
+                    visible = showBack,
+                    enter = expandHorizontally(tween(180), expandFrom = Alignment.Start) + fadeIn(tween(140)),
+                    exit = shrinkHorizontally(tween(150), shrinkTowards = Alignment.Start) + fadeOut(tween(85)),
+                ) {
                     AccessibleIconAction(
                         glyph = LineGlyph.Back,
                         contentDescription = "Back",
                         tint = palette.inkPrimary,
-                        onClick = { action("back", "") },
+                        onClick = { if (showBack) action("back", "") },
                     )
                 }
 
@@ -430,13 +455,22 @@ private fun ReaderTopBar(
                         .weight(1f)
                         .padding(end = 6.dp),
                 ) {
-                    Text(
-                        text = title,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = palette.inkPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    AnimatedContent(
+                        targetState = title,
+                        transitionSpec = {
+                            (fadeIn(tween(115, 65)) + slideInVertically(tween(115, 65)) { it / 3 }) togetherWith
+                                (fadeOut(tween(65)) + slideOutVertically(tween(65)) { -it / 4 })
+                        },
+                        label = "Reader title",
+                    ) { heading ->
+                        Text(
+                            text = heading,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = palette.inkPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     Text(
                         text = subtitle,
                         style = MaterialTheme.typography.bodySmall.copy(
@@ -570,6 +604,32 @@ private fun InboxListContent(
         else -> "inbox"
     }
 
+    Column(modifier = Modifier.fillMaxSize()) {
+        FilterSegmentedStrip(
+            activeFilter = activeFilter,
+            palette = palette,
+            action = action,
+        )
+
+        ReaderPages(state, action, Modifier.weight(1f).fillMaxWidth(), filters = true) { page, dispatch ->
+            InboxRows(page, palette, nowSeconds, today, dispatch)
+        }
+    }
+}
+
+@Composable
+private fun InboxRows(
+    state: ReaderState,
+    palette: ReaderPalette,
+    nowSeconds: Long,
+    today: CalendarDay,
+    action: (String, String) -> Unit,
+) {
+    if (state.busy && state.rows.isEmpty()) {
+        PendingRows()
+        return
+    }
+    val activeFilter = state.screen
     val recentCodes = if (activeFilter == "inbox") {
         state.rows.filter { it.code.isNotBlank() && nowSeconds-it.date in -300L..3600L }.take(2)
     } else {
@@ -588,117 +648,108 @@ private fun InboxListContent(
         urgency == DeadlineUrgency.None && !row.important
     }
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        FilterSegmentedStrip(
-            activeFilter = activeFilter,
-            palette = palette,
-            action = action,
-        )
+    LazyColumn(
+        state = rememberReaderList(state),
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(bottom = 16.dp),
+    ) {
+        if (recentCodes.isNotEmpty()) {
+            item(key = "recent_codes_band") {
+                RecentCodesBand(
+                    rows = recentCodes,
+                    totalCodes = state.rows.count { it.code.isNotBlank() && nowSeconds-it.date in -300L..3600L },
+                    palette = palette,
+                    nowSeconds = nowSeconds,
+                    showSeeAll = true,
+                    title = "RECENT CODES",
+                    action = action,
+                )
+            }
+        }
 
-        LazyColumn(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth(),
-            contentPadding = PaddingValues(bottom = 16.dp),
-        ) {
-            if (recentCodes.isNotEmpty()) {
-                item(key = "recent_codes_band") {
-                    RecentCodesBand(
-                        rows = recentCodes,
-                        totalCodes = state.rows.count { it.code.isNotBlank() && nowSeconds-it.date in -300L..3600L },
+        if (state.rows.isEmpty()) {
+            item(key = "inbox_empty") {
+                EmptyListState(
+                    title = when (activeFilter) {
+                        "unread" -> "No unread messages"
+                        "important" -> "No important messages"
+                        else -> "Inbox is clear"
+                    },
+                    subtitle = "Tap refresh to check for new mail.",
+                    palette = palette,
+                    actionLabel = if (!state.busy) "Refresh" else null,
+                    onAction = { action("refresh", "") },
+                )
+            }
+        } else {
+            if (urgentRows.isNotEmpty()) {
+                item(key = "sec_urgent") {
+                    RailSectionHeader(
+                        railLabel = "DUE",
+                        title = "URGENT DEADLINES",
+                        count = urgentRows.size,
+                        isUrgent = true,
                         palette = palette,
-                        nowSeconds = nowSeconds,
-                        showSeeAll = true,
-                        title = "RECENT CODES",
-                        action = action,
+                    )
+                }
+                itemsIndexed(items = urgentRows, key = { idx, row -> "u_${idx}_${row.id}" }) { _, row ->
+                    ScheduleRailMailRow(
+                        row = row,
+                        timing = computeRailTiming(row, today),
+                        palette = palette,
+                        onOpen = { action("open", row.id) },
                     )
                 }
             }
 
-            if (state.rows.isEmpty()) {
-                item(key = "inbox_empty") {
-                    EmptyListState(
-                        title = when (activeFilter) {
-                            "unread" -> "No unread messages"
-                            "important" -> "No important messages"
-                            else -> "Inbox is clear"
-                        },
-                        subtitle = "Tap refresh to check for new mail.",
+            if (priorityRows.isNotEmpty()) {
+                item(key = "sec_priority") {
+                    RailSectionHeader(
+                        railLabel = "TIME",
+                        title = "IMPORTANT & SCHEDULED",
+                        count = priorityRows.size,
+                        isUrgent = false,
                         palette = palette,
-                        actionLabel = if (!state.busy) "Refresh" else null,
-                        onAction = { action("refresh", "") },
                     )
                 }
-            } else {
-                if (urgentRows.isNotEmpty()) {
-                    item(key = "sec_urgent") {
-                        RailSectionHeader(
-                            railLabel = "DUE",
-                            title = "URGENT DEADLINES",
-                            count = urgentRows.size,
-                            isUrgent = true,
-                            palette = palette,
-                        )
-                    }
-                    itemsIndexed(items = urgentRows, key = { idx, row -> "u_${idx}_${row.id}" }) { _, row ->
-                        ScheduleRailMailRow(
-                            row = row,
-                            timing = computeRailTiming(row, today),
-                            palette = palette,
-                            onOpen = { action("open", row.id) },
-                        )
-                    }
-                }
-
-                if (priorityRows.isNotEmpty()) {
-                    item(key = "sec_priority") {
-                        RailSectionHeader(
-                            railLabel = "TIME",
-                            title = "IMPORTANT & SCHEDULED",
-                            count = priorityRows.size,
-                            isUrgent = false,
-                            palette = palette,
-                        )
-                    }
-                    itemsIndexed(items = priorityRows, key = { idx, row -> "p_${idx}_${row.id}" }) { _, row ->
-                        ScheduleRailMailRow(
-                            row = row,
-                            timing = computeRailTiming(row, today),
-                            palette = palette,
-                            onOpen = { action("open", row.id) },
-                        )
-                    }
-                }
-
-                if (calmRows.isNotEmpty()) {
-                    item(key = "sec_calm") {
-                        RailSectionHeader(
-                            railLabel = "RECV",
-                            title = if (urgentRows.isEmpty() && priorityRows.isEmpty()) "MESSAGES" else "EARLIER",
-                            count = calmRows.size,
-                            isUrgent = false,
-                            palette = palette,
-                        )
-                    }
-                    itemsIndexed(items = calmRows, key = { idx, row -> "c_${idx}_${row.id}" }) { _, row ->
-                        ScheduleRailMailRow(
-                            row = row,
-                            timing = computeRailTiming(row, today),
-                            palette = palette,
-                            onOpen = { action("open", row.id) },
-                        )
-                    }
+                itemsIndexed(items = priorityRows, key = { idx, row -> "p_${idx}_${row.id}" }) { _, row ->
+                    ScheduleRailMailRow(
+                        row = row,
+                        timing = computeRailTiming(row, today),
+                        palette = palette,
+                        onOpen = { action("open", row.id) },
+                    )
                 }
             }
 
-            if (state.more) {
-                item(key = "inbox_load_more") {
-                    LoadMoreFooter(
-                        busy = state.busy,
+            if (calmRows.isNotEmpty()) {
+                item(key = "sec_calm") {
+                    RailSectionHeader(
+                        railLabel = "RECV",
+                        title = if (urgentRows.isEmpty() && priorityRows.isEmpty()) "MESSAGES" else "EARLIER",
+                        count = calmRows.size,
+                        isUrgent = false,
                         palette = palette,
-                        onClick = { action("more", "") },
                     )
                 }
+                itemsIndexed(items = calmRows, key = { idx, row -> "c_${idx}_${row.id}" }) { _, row ->
+                    ScheduleRailMailRow(
+                        row = row,
+                        timing = computeRailTiming(row, today),
+                        palette = palette,
+                        onOpen = { action("open", row.id) },
+                    )
+                }
+            }
+        }
+
+        if (state.more) {
+            item(key = "inbox_load_more") {
+                LoadMoreFooter(
+                    busy = state.busy,
+                    palette = palette,
+                    onClick = { action("more", "") },
+                )
             }
         }
     }
@@ -765,11 +816,17 @@ private fun FilterSegmentPill(
     palette: ReaderPalette,
     onClick: () -> Unit,
 ) {
+    val fill by animateColorAsState(
+        if (selected) palette.accent else palette.bgSurfaceSubtle, tween(145), label = "Filter background"
+    )
+    val ink by animateColorAsState(
+        if (selected) palette.accentOn else palette.inkSecondary, tween(145), label = "Filter text"
+    )
     Box(
         modifier = Modifier
             .sizeIn(minHeight = 36.dp)
             .clip(RoundedCornerShape(999.dp))
-            .background(if (selected) palette.accent else Color.Transparent)
+            .background(fill)
             .clickable(role = Role.Tab, onClick = onClick)
             .semantics { this.selected = selected }
             .padding(horizontal = 13.dp, vertical = 8.dp),
@@ -781,7 +838,7 @@ private fun FilterSegmentPill(
                 fontSize = 12.5.sp,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             ),
-            color = if (selected) palette.accentOn else palette.inkSecondary,
+            color = ink,
             maxLines = 1,
         )
     }
@@ -1056,11 +1113,16 @@ private fun ScheduleRailMailRow(
         append(row.subject.ifBlank { "No subject" })
     }
 
+    val touch = remember { MutableInteractionSource() }
+    val pressed by touch.collectIsPressedAsState()
+    val scale by animateFloatAsState(if (pressed) .984f else 1f, tween(if (pressed) 75 else 135), label = "Mail press")
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .graphicsLayer { scaleX = scale; scaleY = scale }
             .background(rowBackground)
-            .clickable(role = Role.Button, onClick = onOpen)
+            .clickable(interactionSource = touch, indication = androidx.compose.foundation.LocalIndication.current,
+                role = Role.Button, onClick = onOpen)
             .semantics(mergeDescendants = true) {
                 contentDescription = spokenSummary
             },
@@ -1357,7 +1419,9 @@ private fun CodesContent(
         }
         HorizontalDivider(thickness = 1.dp, color = palette.borderHairline)
 
-        if (codeRows.isEmpty()) {
+        if (state.busy && codeRows.isEmpty()) {
+            PendingRows()
+        } else if (codeRows.isEmpty()) {
             EmptyListState(
                 title = "No recent verification codes",
                 subtitle = "Codes from the last hour appear here for one-tap copy.",
@@ -1367,6 +1431,7 @@ private fun CodesContent(
             )
         } else {
             LazyColumn(
+                state = rememberReaderList(state),
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth(),
@@ -1600,7 +1665,8 @@ private fun SearchContent(
         }
         HorizontalDivider(thickness = 1.dp, color = palette.borderHairline)
 
-        LazyColumn(
+        if (state.busy && state.rows.isEmpty()) PendingRows() else LazyColumn(
+            state = rememberReaderList(state),
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
@@ -1664,7 +1730,8 @@ private fun FoldersContent(
     palette: ReaderPalette,
     action: (String, String) -> Unit,
 ) {
-    LazyColumn(
+    if (state.busy && state.folders.isEmpty()) PendingRows() else LazyColumn(
+        state = rememberReaderList(state),
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 20.dp),
     ) {
@@ -1750,7 +1817,8 @@ private fun FolderMessagesContent(
     today: CalendarDay,
     action: (String, String) -> Unit,
 ) {
-    LazyColumn(
+    if (state.busy && state.rows.isEmpty()) PendingRows() else LazyColumn(
+        state = rememberReaderList(state),
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 16.dp),
     ) {
@@ -2282,7 +2350,8 @@ private fun ReaderBottomNav(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(66.dp)
-                    .padding(horizontal = 6.dp),
+                    .padding(horizontal = 6.dp)
+                    .tabHighlight(screen, palette.bgActiveTint),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 BottomNavItem(
@@ -2331,7 +2400,10 @@ private fun BottomNavItem(
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
-    val contentColor = if (selected) palette.accent else palette.inkMuted
+    val contentColor by animateColorAsState(
+        if (selected) palette.accent else palette.inkMuted, tween(150), label = "Tab tint"
+    )
+    val size by animateFloatAsState(if (selected) 1.08f else 1f, tween(170), label = "Tab emphasis")
 
     Column(
         modifier = modifier
@@ -2349,8 +2421,7 @@ private fun BottomNavItem(
             modifier = Modifier
                 .width(54.dp)
                 .height(30.dp)
-                .clip(RoundedCornerShape(999.dp))
-                .background(if (selected) palette.bgActiveTint else Color.Transparent),
+                .graphicsLayer { scaleX = size; scaleY = size },
             contentAlignment = Alignment.Center,
         ) {
             GlyphIcon(glyph = glyph, tint = contentColor, size = 20.dp)

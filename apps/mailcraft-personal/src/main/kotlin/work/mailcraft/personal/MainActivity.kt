@@ -340,7 +340,8 @@ class MainActivity: ComponentActivity() {
         val offset=if(more) next else 0
         val existing=ui
         ui=when {
-            id.isNotEmpty() || more -> existing.copy(busy=true,notice="")
+            id.isNotEmpty() || more || (existing.screen==screen && existing.query==term && existing.folder==folderName) ->
+                existing.copy(busy=true,notice="")
             else -> ReaderState(screen=screen,query=term,folder=folderName,busy=true)
         }
         pending=lifecycleScope.launch {

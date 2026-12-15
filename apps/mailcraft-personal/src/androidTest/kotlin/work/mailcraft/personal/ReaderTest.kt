@@ -112,11 +112,50 @@ class ReaderTest {
         }
     }
 
+    @Test fun navigationKeysIgnoreRefreshAndTyping(){
+        val inbox=ReaderState()
+        assertEquals(inbox.pageKey(),inbox.copy(busy=true,notice="Refreshing").pageKey())
+        assertEquals(inbox.pageKey(),inbox.copy(screen="unread").pageKey())
+        assertNotEquals(inbox.pageKey(true),inbox.copy(screen="important").pageKey(true))
+        val search=inbox.copy(screen="search")
+        assertEquals(search.pageKey(),search.copy(query="Travel").pageKey())
+        assertEquals(1,inbox.copy(screen="folder",folder="Work").pageKey().depth)
+        assertEquals(2,inbox.copy(screen="detail").pageKey().depth)
+        assertEquals(listOf(0,1,2,3),listOf("inbox","codes","search","folders").map(::tabIndex))
+    }
+
+    @Test fun backRestoresScrolledInbox(){
+        start()
+        signIn()
+        val w=device.displayWidth
+        val h=device.displayHeight
+        device.swipe(w/2,h*3/4,w/2,h/4,35)
+        device.waitForIdle()
+        val row=device.findObjects(By.descContains("Workshop notes ")).first {
+            it.visibleCenter.y in h/3..(2*h/3)
+        }
+        val summary=row.contentDescription
+        val y=row.visibleCenter.y
+        row.click()
+        show(By.textContains("Outline for the next session"))
+        show(By.desc("Back")).click()
+        show(By.desc(summary))
+        device.waitForIdle()
+        assertEquals("Back should restore the same row and offset",y.toDouble(),show(By.desc(summary)).visibleCenter.y.toDouble(),6.0)
+        show(By.text("Unread")).click()
+        show(By.text("3 unread"))
+        show(By.text("All")).click()
+        show(By.desc(summary))
+        device.waitForIdle()
+        assertEquals(y.toDouble(),show(By.desc(summary)).visibleCenter.y.toDouble(),6.0)
+    }
+
     @Test fun readPrioritySearchAndLock(){
         start()
         signIn()
         show(By.text("Important")).click()
         show(By.text("1 important"))
+        device.waitForIdle()
         show(By.descContains("Revised vendor quote")).click()
         show(By.text("SUMMARY"))
         show(By.textContains("Confirm the budget"))
