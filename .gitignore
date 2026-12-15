@@ -35,6 +35,18 @@ plan/
 /work/
 /outputs/
 
+# Local Android signing, service configuration and installation packages
+local.properties
+key.properties
+keystore.properties
+signing.properties
+google-services.json
+*.apk
+*.aab
+*.apks
+*.idsig
+*.pk8
+
 # Operator settings, authentication and encryption keys
 .env
 .env.*

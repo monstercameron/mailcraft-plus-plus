@@ -1,5 +1,7 @@
 # Personal Mail for Android
 
+**[MailCraft++ Mobile](https://github.com/monstercameron/mailcraft-plus-plus-mobile) is the standalone Android project.** Use it for new mobile development, setup and Android issues. This directory retains the original workspace build for the server repository. The two builds share the [reader API](../../relay) and Rust mail libraries. The instructions below apply to this checkout.
+
 **Read-only preview · Android 13 or later · ARM64**
 
 Sign in with your owner password and, if enrolled, an authenticator or recovery code. The phone connects to the Personal Mail Go relay. Gmail credentials, model keys and the database encryption key stay on the server. This reader has a separate app ID from the original MailCraft Android client.

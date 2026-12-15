@@ -4,7 +4,7 @@
 
 We built **Personal Mail** on [MailCraft](https://github.com/UCSLabs/mailcraft). It's a self-hosted web app for one Gmail account. **TypeSafe Jev** sorts incoming mail using categories you define. **GPT-6 Luna** writes two-line summaries, helps with replies and gives questionable junk a second look. You can use the inbox with both switched off.
 
-[Run it locally](#try-it-locally) · [Explore Smart tools](#ask-25-focused-questions-about-your-mail) · [See what changed](#what-we-changed-in-mailcraft) · [Check what goes to each model](#what-leaves-the-server) · [Deploy with Docker](#deploy-on-your-own-host) · [Version 0.6.0](VERSION)
+[Run it locally](#try-it-locally) · [Explore Smart tools](#ask-25-focused-questions-about-your-mail) · [See what changed](#what-we-changed-in-mailcraft) · [Check what goes to each model](#what-leaves-the-server) · [Deploy with Docker](#deploy-on-your-own-host) · [Android app](https://github.com/monstercameron/mailcraft-plus-plus-mobile) · [Current version](VERSION)
 
 ## Desktop and Android
 
@@ -14,7 +14,9 @@ A supplier changes a quote. On desktop, the summary shows the new price and the 
 
 ### Android reader
 
-The [native Android reader](apps/mailcraft-personal/README.md) is a read-only preview for the Personal Mail Go relay. Read important mail, check a deadline, search across filed mail or copy a recent code. HTML mail uses native formatting. Images stay hidden until you approve them once or remember a choice for that email. Stay signed in on this phone, or enable **Lock on exit** to unlock with a supported fingerprint, face or owner sign-in. Enable the bell for battery-conscious background checks and a private new-mail notification that hides message details. These screens were rendered by Jetpack Compose on an ARM64 emulator.
+**[MailCraft++ Mobile](https://github.com/monstercameron/mailcraft-plus-plus-mobile)** is the companion Android repository. Start there for the standalone source, [build instructions](https://github.com/monstercameron/mailcraft-plus-plus-mobile#build-the-app) and [emulator tests with fictional mail](https://github.com/monstercameron/mailcraft-plus-plus-mobile/blob/main/docs/testing.md). This repository supplies the Go relay, the `/reader/v1` API and the Rust libraries used on the phone.
+
+The native Android reader is a read-only preview for one synced Gmail account. Read important mail, check a deadline, search across filed mail or copy a recent code. HTML mail uses native formatting. Images stay hidden until you approve them once or remember a choice for that email. Stay signed in on this phone, or enable **Lock on exit** to unlock with a supported fingerprint, face or owner sign-in. Enable the bell for battery-conscious background checks and a private new-mail notification that hides message details. These screens were rendered by Jetpack Compose on an ARM64 emulator.
 
 | Inbox and deadlines | Summary and original | Search | Verification codes |
 |:---:|:---:|:---:|:---:|
@@ -211,7 +213,8 @@ For your own mail, open [Personal Mail](http://127.0.0.1:8772/), choose **Connec
 1. Check outbound access to Gmail IMAP on port 993 and SMTP on 465. If the host blocks SMTP, set `MAIL_RECEIVE_ONLY=1` in `.env` before starting the service. This disables SMTP. Until you authorize Gmail HTTPS sending, messages remain in Outbox.
 2. Set `MAIL_ORIGIN` to your exact HTTPS origin. For Linux, use [a mounted password verifier and SSH recovery](PERSONAL-MAIL.md#recovering-a-forgotten-owner-password). Alternatively set `RELAY_PASSWORD` to a unique random value of at least 24 characters.
 3. Keep port 8772 on loopback. Put a reverse proxy in front of it, preserve the Host header and support WebSocket upgrades. Follow the [HTTPS and storage guide](PERSONAL-MAIL.md#private-https-site) before making it reachable.
-4. Use the source build above or, once published, a versioned GitHub Container Registry image. For release `v0.4.0` the image name is `ghcr.io/monstercameron/mailcraft-plus-plus:0.4.0`. Verify the image digest before deploying.
+4. Build from source or pull a versioned GitHub Container Registry image such as `ghcr.io/monstercameron/mailcraft-plus-plus:0.12.1`. Verify the image digest before deploying.
+5. For Android, [build and sign the companion app](https://github.com/monstercameron/mailcraft-plus-plus-mobile/blob/main/docs/distribution.md) for that same HTTPS origin. Mount the signed APK to offer it on both lock screens. The package is public and the mailbox still requires sign-in.
 
 ## Build on it
 
