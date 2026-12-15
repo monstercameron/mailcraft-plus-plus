@@ -1,4 +1,6 @@
 # Build output and local workspace
+*.reader-keys
+.reader-keys-*
 *~
 plan/
 /target

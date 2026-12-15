@@ -36,6 +36,7 @@ type ownerSession struct {
 }
 
 type ownerSessions struct {
+	registry *readerRegistry
 	mu       sync.Mutex
 	active   map[[32]byte]*ownerSession
 	attempt  sync.Mutex
@@ -52,7 +53,13 @@ func (s *relay) cookie(value string) *http.Cookie {
 	return &http.Cookie{Name: name, Value: value, Path: "/", HttpOnly: true, Secure: secure, SameSite: http.SameSiteStrictMode}
 }
 
-func (a *ownerSessions) revoke(key [32]byte) {
+func (a *ownerSessions) revoke(key [32]byte) bool {
+	wasDevice := a.active[key] != nil && a.active[key].device != nil
+	a.drop(key)
+	return !wasDevice || a.saveReaders()
+}
+
+func (a *ownerSessions) drop(key [32]byte) {
 	if old := a.active[key]; old != nil {
 		delete(a.active, key)
 		old.timer.Stop()
@@ -200,6 +207,12 @@ func (s *relay) issueOwnerSession(w http.ResponseWriter, r *http.Request, key [3
 	}
 	a.active[digest] = entry
 	a.schedule(digest, entry)
+	if entry.device != nil && !a.saveReaders() {
+		a.drop(digest)
+		a.mu.Unlock()
+		w.WriteHeader(503)
+		return
+	}
 	a.mu.Unlock()
 	s.recordSecurity("login-"+method, r)
 	if readerOnly {

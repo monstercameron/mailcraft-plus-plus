@@ -711,8 +711,12 @@ func (s *relay) handleSecurityRevoke(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Session not found", http.StatusNotFound)
 		return
 	}
-	a.revoke(targetKey)
+	saved := a.revoke(targetKey)
 	a.mu.Unlock()
+	if !saved {
+		w.WriteHeader(503)
+		return
+	}
 
 	s.recordSecurity("session_revoke", r)
 	w.WriteHeader(http.StatusNoContent)

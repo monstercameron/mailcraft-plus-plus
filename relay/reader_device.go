@@ -131,12 +131,17 @@ func (s *relay) resumeReader(w http.ResponseWriter, r *http.Request) {
 	if next.accessUntil.After(old.hardStop) {
 		next.accessUntil = old.hardStop
 	}
-	a.revoke(device.digest)
+	a.drop(device.digest)
 	ctx, cancel := context.WithCancel(context.Background())
 	entry := &ownerSession{readerOnly: true, device: &next, id: old.id, started: old.started, label: readerLabel,
 		until: old.until, hardStop: old.hardStop, ctx: ctx, cancel: cancel}
 	a.active[next.digest] = entry
 	a.schedule(next.digest, entry)
+	if in.Replacement != "" && !a.saveReaders() {
+		a.drop(next.digest)
+		w.WriteHeader(503)
+		return
+	}
 	w.Header().Set("X-Reader-Token", value)
 	w.Header().Set("X-Reader-Device", next.id)
 	w.WriteHeader(204)

@@ -515,6 +515,7 @@ func (s *relay) close() {
 	s.stopBackups()
 	s.gmail.stop()
 	s.owners.mu.Lock()
+	s.owners.registry = nil // Shutdown is not a device revocation.
 	for k := range s.owners.active {
 		s.owners.revoke(k)
 	}
@@ -566,6 +567,12 @@ func initRelay(root, origin, dbPath string, getenv func(string) string) (*relay,
 	clear(master)
 	if err != nil {
 		return nil, err
+	}
+	if getenv("RELAY_PASSWORD_HASH_FILE") != "" && strings.HasPrefix(origin, "https://") {
+		if err = s.enableReaderKeys(dbPath); err != nil {
+			s.close()
+			return nil, err
+		}
 	}
 	if err = s.configureMailModel(); err != nil {
 		s.close()

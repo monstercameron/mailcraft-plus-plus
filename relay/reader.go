@@ -88,8 +88,12 @@ func (s *relay) reader(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if path == "/reader/v1/logout" {
-		a.revoke(digest)
+		saved := a.revoke(digest)
 		a.mu.Unlock()
+		if !saved {
+			w.WriteHeader(503)
+			return
+		}
 		s.recordSecurity("logout", r)
 		w.WriteHeader(204)
 		return

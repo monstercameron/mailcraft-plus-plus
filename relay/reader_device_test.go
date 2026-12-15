@@ -16,6 +16,22 @@ import (
 
 func TestReaderDevice(t *testing.T) {
 	s, creds := ownerFixture(t)
+	path := t.TempDir() + "/mail"
+	if err := s.enableReaderKeys(path); err != nil {
+		t.Fatal(err)
+	}
+	restart := func() {
+		t.Helper()
+		a := &s.owners
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		for k := range a.active {
+			a.drop(k)
+		}
+		if err := s.enableReaderKeys(path); err != nil {
+			t.Fatal(err)
+		}
+	}
 	pair := func() (*ecdsa.PrivateKey, string) {
 		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
@@ -73,6 +89,10 @@ func TestReaderDevice(t *testing.T) {
 		return string(b)
 	}
 	readerCall(t, s, "status", token, "{}", 204)
+	restart()
+	readerCall(t, s, "status", token, "{}", 401)
+	token = readerCall(t, s, "resume", "", sign(key, id, challenge(id, 204), ""), 204).Header().Get("X-Reader-Token")
+	readerCall(t, s, "status", token, "{}", 204)
 	readerCall(t, s, "pause", token, "{}", 204)
 	readerCall(t, s, "page", token, `{"view":"inbox"}`, 401)
 	readerCall(t, s, "challenge", token, `{"id":"`+id+`"}`, 400)
@@ -89,11 +109,15 @@ func TestReaderDevice(t *testing.T) {
 	rotate := sign(key, id, challenge(id, 204), nextPub)
 	w = readerCall(t, s, "resume", "", rotate, 204)
 	challenge(id, 401)
+	restart()
+	challenge(id, 401)
 	id = w.Header().Get("X-Reader-Device")
 	newer := w.Header().Get("X-Reader-Token")
 	readerCall(t, s, "status", token, "{}", 401)
-	assertWeek(newer)
+	readerCall(t, s, "status", newer, "{}", 401)
+	newer = readerCall(t, s, "resume", "", sign(next, id, challenge(id, 204), ""), 204).Header().Get("X-Reader-Token")
 	readerCall(t, s, "status", newer, "{}", 204)
+	assertWeek(newer)
 	ownerRequest(t, s, "/store/mailbox", s.cookie(newer), "", "", "", 403)
 	proof := sign(next, id, challenge(id, 204), "")
 	w = readerCall(t, s, "resume", "", proof, 204)
@@ -123,6 +147,7 @@ func TestReaderDevice(t *testing.T) {
 	a.mu.Lock()
 	a.revoke(readerDigest(last))
 	a.mu.Unlock()
+	restart()
 	readerCall(t, s, "resume", "", proof, 401)
 	challenge(id, 401)
 }

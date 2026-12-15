@@ -75,7 +75,7 @@ Choose **Filter newest 20** on the first Inbox page for a single batch, or selec
 
 **Suggest categories** scans loaded mail in the current account, including local folders and the current Inbox page. It uses subjects, cached excerpts and available message text. It makes no storage or model requests of its own. It ranks a built-in English topic list by recurring matches, skips names and aliases already present, and requires at least two matching messages. Expand examples, select useful topics, and edit the names and descriptions in **Review**. **Add rules** creates matching local folders and saved MailCraft category rules that Jev uses on subsequent runs. Original messages stay in place.
 
-Android access tokens issued to enrolled phones last up to seven days. A new signed device proof rotates the token within the original 30-day registration. Locking, revocation, sign-out and a relay restart can end access earlier. A legacy reader login without a phone key still expires after 15 minutes. Notifications use a separate permission.
+Android access tokens issued to enrolled phones last up to seven days. A new signed device proof rotates the token within the original 30-day registration. Locking, revocation and sign-out can end access earlier. With a mounted password verifier and an unsealed startup, the encrypted .reader-keys file beside the database retains device public keys across restarts. The phone must sign a fresh challenge. Bearer tokens stay in memory. Changing the verifier invalidates those registrations. Other setups require sign-in after a restart. A legacy reader login without a phone key still expires after 15 minutes. Notifications use a separate permission.
 
 ## Testing importance rules
 
