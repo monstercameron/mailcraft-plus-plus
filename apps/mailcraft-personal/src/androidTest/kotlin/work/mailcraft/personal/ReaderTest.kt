@@ -76,6 +76,52 @@ class ReaderTest {
         assertFalse(device.hasObject(By.text("1 recent code")))
     }
 
+    @Test fun privateBackgroundAlerts(){
+        inst.uiAutomation.grantRuntimePermission(context.packageName,android.Manifest.permission.POST_NOTIFICATIONS)
+        val jobs=context.getSystemService(android.app.job.JobScheduler::class.java)!!
+        val notifications=context.getSystemService(android.app.NotificationManager::class.java)!!
+        fun active()=notifications.activeNotifications.filter { it.id==MailAlerts.JOB }
+        MailAlerts.disable(context)
+        try {
+            start()
+            signIn()
+            show(By.desc("Mail alerts off")).click()
+            show(By.text("Enable alerts")).click()
+            show(By.desc("Mail alerts on"))
+            device.pressHome()
+            val job=jobs.getPendingJob(MailAlerts.JOB)!!
+            assertTrue(job.isPersisted && job.isPeriodic && job.isRequireBatteryNotLow)
+            assertTrue(job.requiredNetwork!=null && job.intervalMillis>=900000L)
+            var current=""
+            kotlinx.coroutines.runBlocking {
+                MailAlerts.checkMail(context){grant->
+                    val denied=runCatching{Relay.page(grant,"inbox")}.exceptionOrNull()
+                    assertTrue(denied is RelayError && denied.status==403)
+                    current=Relay.arrival(grant)
+                    current
+                }
+                assertTrue(active().isEmpty())
+                val changed=current.take(32)+"a".repeat(32)
+                MailAlerts.checkMail(context){changed}
+                kotlinx.coroutines.delay(700)
+                val posted=active().single()
+                assertEquals("New mail",posted.notification.extras.getString(android.app.Notification.EXTRA_TITLE))
+                assertEquals(android.app.Notification.VISIBILITY_PRIVATE,posted.notification.visibility)
+                MailAlerts.checkMail(context){changed}
+                kotlinx.coroutines.delay(400)
+                assertEquals(posted.postTime,active().single().postTime)
+            }
+            context.startActivity(Intent(context,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            show(By.text("Unlock"))
+            signIn()
+            show(By.desc("Mail alerts on")).click()
+            show(By.text("Turn off")).click()
+            show(By.desc("Mail alerts off"))
+            assertNull(jobs.getPendingJob(MailAlerts.JOB))
+            assertFalse(MailAlerts.enabled(context))
+        } finally {MailAlerts.disable(context)}
+    }
+
     @Test fun liveReaderContract(){
         assertEquals("https://localhost:18443",BuildConfig.ORIGIN)
         assertFalse(NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted("localhost"))

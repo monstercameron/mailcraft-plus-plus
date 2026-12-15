@@ -23,6 +23,7 @@ const (
 
 type ownerSession struct {
 	readerOnly      bool
+	alerts          *alertState
 	channel         *privateChannel
 	started         time.Time
 	label           string

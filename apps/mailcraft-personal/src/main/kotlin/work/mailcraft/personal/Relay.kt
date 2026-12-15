@@ -10,7 +10,7 @@ import javax.net.ssl.HttpsURLConnection
 import org.json.JSONObject
 
 data class ReaderState(
-    val screen:String="inbox", val rows:List<MailRow> = emptyList(), val detail:MailRow?=null,
+    val alerts:Boolean=false, val screen:String="inbox", val rows:List<MailRow> = emptyList(), val detail:MailRow?=null,
     val query:String="", val more:Boolean=false, val busy:Boolean=false, val notice:String="",
     val folders:List<String> = emptyList(), val folder:String="", val dark:Boolean=false
 )
@@ -59,7 +59,13 @@ internal object Relay {
                 ?: throw RelayError(502)
         }
     fun logout(token:String) = post("logout",token,JSONObject()) { Unit }
-    fun status(token:String) = post("status",token,JSONObject()) { Unit }
+    fun status(token:String) = post("status",token,JSONObject()) { it.getHeaderField("X-Reader-Inbox") }
+    private fun HttpsURLConnection.field(name:String) =
+        getHeaderField(name)?.takeIf { it.matches(Regex("[a-f0-9]{64}")) } ?: throw RelayError(502)
+    fun alerts(token:String) = post("alerts",token,JSONObject()) {
+        it.field("X-Reader-Token") to it.field("X-Reader-Arrival")
+    }
+    fun arrival(grant:String) = post("arrival",grant,JSONObject()) { it.field("X-Reader-Arrival") }
 
     fun page(token:String, view:String, query:String="", folder:String="", id:String="", snapshot:String="", offset:Int=0):Page {
         val request=JSONObject().put("view",view).put("query",query).put("folder",folder)

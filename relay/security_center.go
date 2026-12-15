@@ -193,7 +193,7 @@ func isAllowedPlatformLabel(s string) bool {
 }
 
 func sanitizeDeviceLabel(raw string) string {
-	if raw == "Unknown device" {
+	if raw == "Unknown device" || raw == alertLabel {
 		return raw
 	}
 	if isAllowedBrowserLabel(raw) && raw != "Browser" {
@@ -545,6 +545,9 @@ func (s *relay) handleSecurityData(w http.ResponseWriter, r *http.Request) {
 			started = v.hardStop.Add(-sessionLifetime).UTC()
 		}
 		lastSeen := v.until.Add(-sessionIdle).UTC()
+		if v.alerts != nil {
+			lastSeen = v.alerts.checked.UTC()
+		}
 		if !started.IsZero() && lastSeen.Before(started) {
 			lastSeen = started
 		}

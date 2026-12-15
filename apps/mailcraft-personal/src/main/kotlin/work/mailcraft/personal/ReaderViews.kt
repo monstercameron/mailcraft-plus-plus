@@ -200,6 +200,7 @@ private enum class LineGlyph {
     Key,
     Search,
     Folder,
+    Bell,
     Lock,
     Sun,
     Moon,
@@ -439,6 +440,13 @@ private fun ReaderTopBar(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+
+                AccessibleIconAction(
+                    glyph = LineGlyph.Bell,
+                    contentDescription = if (state.alerts) "Mail alerts on" else "Mail alerts off",
+                    tint = if (state.alerts) palette.accent else palette.inkMuted,
+                    onClick = { action("alerts", "") },
+                )
 
                 LockPillButton(
                     palette = palette,
@@ -2454,6 +2462,16 @@ private fun GlyphIcon(
                     close()
                 }
                 drawPath(p, tint, style = s)
+            }
+            LineGlyph.Bell -> {
+                val bell = Path().apply {
+                    moveTo(w * .14f, h * .76f)
+                    cubicTo(w * .32f, h * .60f, w * .09f, h * .13f, w * .5f, h * .13f)
+                    cubicTo(w * .91f, h * .13f, w * .68f, h * .60f, w * .86f, h * .76f)
+                    close()
+                }
+                drawPath(bell, tint, style = s)
+                drawLine(tint, pt(11f, 21f), pt(13f, 21f), strokeWidth = s.width, cap = StrokeCap.Round)
             }
             LineGlyph.Lock -> {
                 drawRoundRect(

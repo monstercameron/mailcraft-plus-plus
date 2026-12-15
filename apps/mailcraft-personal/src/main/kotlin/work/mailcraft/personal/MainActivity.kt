@@ -2,6 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 package work.mailcraft.personal
 
+import android.Manifest
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import androidx.activity.result.contract.ActivityResultContracts
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
@@ -39,6 +44,46 @@ class MainActivity: ComponentActivity() {
     private var lockedEpoch by mutableStateOf(0)
     private var pending:Job?=null
     private var expiry=0L
+    private var watcher:Job?=null
+    private var alertDialog by mutableStateOf(false)
+    private var changingAlerts by mutableStateOf(false)
+    private val permission=registerForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+        if(allowed && session.isNotEmpty() && MailAlerts.permitted(this)) changeAlerts(true)
+        else if(session.isNotEmpty()) ui=ui.copy(notice="Notifications are off. Allow them in Android settings.")
+    }
+
+    private fun toggleAlerts(){
+        alertDialog=false
+        if(MailAlerts.enabled(this)) changeAlerts(false)
+        else if(MailAlerts.permitted(this)) changeAlerts(true)
+        else if(getPreferences(MODE_PRIVATE).getBoolean("asked",false) &&
+                !shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)){
+            runCatching { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:"+packageName))) }
+        } else {
+            getPreferences(MODE_PRIVATE).edit().putBoolean("asked",true).apply()
+            permission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+    private fun changeAlerts(enabled:Boolean){
+        if(changingAlerts || session.isEmpty())return
+        changingAlerts=true
+        val current=session
+        lifecycleScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    if(enabled)MailAlerts.enable(applicationContext,current)
+                    else MailAlerts.disable(applicationContext)
+                }
+                if(current==session) ui=ui.copy(notice=if(enabled)"Mail alerts on" else "Mail alerts off")
+            } catch(e:Exception){
+                if(current==session)ui=ui.copy(notice=when((e as? RelayError)?.status){
+                    503 -> "Gmail sync is paused. Reconnect Gmail and try again."
+                    429 -> "Remove an old device in Security and try again."
+                    else -> "Could not change alerts. Check notifications and try again."
+                })
+            } finally {changingAlerts=false}
+        }
+    }
 
     override fun onCreate(savedInstanceState:Bundle?) {
         super.onCreate(savedInstanceState)
@@ -50,18 +95,38 @@ class MainActivity: ComponentActivity() {
                 key(lockedEpoch) { SignIn(ui.busy,ui.notice,::login) }
             } else {
                 BackHandler { action("back","") }
-                ReaderViews(ui,::action)
+                ReaderViews(ui.copy(alerts=MailAlerts.enabled(this)),::action)
+                if(alertDialog){
+                    val enabled=MailAlerts.enabled(this)
+                    MaterialTheme(colorScheme=if(ui.dark) darkColorScheme() else lightColorScheme()){
+                        AlertDialog(onDismissRequest={alertDialog=false},
+                            title={Text("Background mail alerts")},
+                            text={Text(if(enabled)"Android checks for new mail about every 15 minutes when online and battery allows. Your inbox stays locked. Alerts hide senders and message text."
+                                else "Get a private notification when mail arrives. Android batches checks about every 15 minutes and can delay them to save battery. Your inbox stays locked.")},
+                            confirmButton={TextButton(onClick=::toggleAlerts){Text(if(enabled)"Turn off" else "Enable alerts")}},
+                            dismissButton={TextButton(onClick={alertDialog=false}){Text("Cancel")}})
+                    }
+                }
             }
         }
-        lifecycleScope.launch {
-            while(isActive){
+    }
+
+    // Reuse the existing foreground session check. No timer runs while locked.
+    private fun watch(current:String){
+        watcher?.cancel()
+        watcher=lifecycleScope.launch {
+            var revision:String?=null
+            while(isActive && current==session){
+                if(SystemClock.elapsedRealtime()>=expiry){lock();return@launch}
+                val updated=try { withContext(Dispatchers.IO){Relay.status(current)} }
+                    catch(e:CancellationException){throw e}
+                    catch(_:Exception){if(current==session)lock();return@launch}
+                if(current!=session)return@launch
+                if(updated!=null && !ui.busy){
+                    if(revision!=null && updated!=revision && ui.screen=="inbox" && ui.rows.size<=30)load("inbox")
+                    revision=updated
+                } else if(revision==null) revision=updated
                 delay(10000)
-                val current=session
-                if(current.isEmpty()) continue
-                if(SystemClock.elapsedRealtime()>=expiry){lock();continue}
-                val valid=try { withContext(Dispatchers.IO){Relay.status(current)}; true }
-                    catch(e:Exception){false}
-                if(!valid && current==session) lock()
             }
         }
     }
@@ -72,6 +137,9 @@ class MainActivity: ComponentActivity() {
         super.onStop()
     }
     private fun lock(){
+        watcher?.cancel()
+        watcher=null
+        alertDialog=false
         val old=session
         session=""
         generation++
@@ -100,6 +168,7 @@ class MainActivity: ComponentActivity() {
                         session=it
                         expiry=SystemClock.elapsedRealtime()+15*60*1000
                         load("inbox")
+                        watch(it)
                     }.onFailure {
                         ui=ui.copy(busy=false,notice=when((it as? RelayError)?.status) {
                             401 -> "Sign-in declined. Check your password and verification code."
@@ -137,6 +206,12 @@ class MainActivity: ComponentActivity() {
                     previous=existing.screen
                     ui=existing.copy(screen="detail",detail=detail,busy=false,notice="",dark=ui.dark)
                 } else {
+                    if(screen=="inbox" && !more && MailAlerts.enabled(this@MainActivity)) {
+                        lifecycleScope.launch {
+                            runCatching { withContext(Dispatchers.IO){MailAlerts.checkMail(applicationContext,true)} }
+                            if(current==session)ui=ui.copy(alerts=MailAlerts.enabled(applicationContext))
+                        }
+                    }
                     snapshot=page.snapshot
                     next=page.next
                     val shown=if(screen=="codes") page.rows.filter{it.code.isNotBlank()} else page.rows
@@ -161,6 +236,7 @@ class MainActivity: ComponentActivity() {
         if(session.isEmpty())return
         if(SystemClock.elapsedRealtime()>=expiry){lock();return}
         when(kind){
+            "alerts" -> if(!changingAlerts)alertDialog=true
             "lock" -> lock()
             "theme" -> ui=ui.copy(dark=!ui.dark)
             "refresh" -> load(ui.screen,ui.query,ui.folder)

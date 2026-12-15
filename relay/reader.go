@@ -61,6 +61,10 @@ func (s *relay) reader(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	digest := readerDigest(value)
+	var mark arrivalMark
+	if path == "/reader/v1/alerts" || path == "/reader/v1/arrival" {
+		mark = s.arrivalMark()
+	}
 	a := &s.owners
 	a.mu.Lock()
 	entry := a.active[digest]
@@ -76,8 +80,18 @@ func (s *relay) reader(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(204)
 		return
 	}
+	// A notification grant can check a cursor or revoke itself, never read mail
+	// or create another grant. Keep this check ahead of all general routes.
+	if entry.alerts != nil || path == "/reader/v1/alerts" || path == "/reader/v1/arrival" {
+		defer a.mu.Unlock()
+		a.alertRoute(w, path, entry, mark)
+		return
+	}
 	a.mu.Unlock()
 	if path == "/reader/v1/status" {
+		if revision := s.inboxRevision(); revision != "" {
+			w.Header().Set("X-Reader-Inbox", revision)
+		}
 		w.WriteHeader(204)
 		return
 	}
