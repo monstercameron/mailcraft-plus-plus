@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/emersion/go-imap/v2"
@@ -43,10 +44,43 @@ type progress struct {
 	Total, Headers, Stored, Large int
 }
 type gmailSync struct {
-	events cacheEvents
-	mu     sync.Mutex
-	run    *worker
+	events       cacheEvents
+	mu           sync.Mutex
+	run          *worker
+	startTimeout time.Duration
+	pollInterval time.Duration
+	retryInitial time.Duration
+	retryMax     time.Duration
 }
+
+func (g *gmailSync) getStartTimeout() time.Duration {
+	if g.startTimeout > 0 {
+		return g.startTimeout
+	}
+	return 150 * time.Second
+}
+
+func (g *gmailSync) getPollInterval() time.Duration {
+	if g.pollInterval > 0 {
+		return g.pollInterval
+	}
+	return 5 * time.Minute
+}
+
+func (g *gmailSync) getRetryInitial() time.Duration {
+	if g.retryInitial > 0 {
+		return g.retryInitial
+	}
+	return time.Minute
+}
+
+func (g *gmailSync) getRetryMax() time.Duration {
+	if g.retryMax > 0 {
+		return g.retryMax
+	}
+	return 15 * time.Minute
+}
+
 type scanTicket struct {
 	done  chan struct{}
 	value *index
@@ -109,6 +143,7 @@ func (s *relay) startGmail(auth login) (*worker, *scanTicket) {
 				case w.refresh <- struct{}{}:
 				default:
 				}
+				s.log().syncRefresh()
 			}
 			return w, w.next
 		}
@@ -120,6 +155,7 @@ func (s *relay) startGmail(auth login) (*worker, *scanTicket) {
 	w := &worker{events: &g.events, ctx: ctx, stop: cancel, auth: auth, next: ticket, finished: make(chan struct{}), refresh: make(chan struct{}, 1), report: progress{State: "Connecting"}}
 	g.run = w
 	g.events.signal()
+	s.log().backgroundStart()
 	go s.background(w)
 	return w, ticket
 }
@@ -154,15 +190,22 @@ func (s *relay) connect(ctx context.Context, auth login) (*imapclient.Client, *i
 	}
 	abort := context.AfterFunc(ctx, func() { conn.Close() })
 	defer abort()
-	timeout := time.AfterFunc(45*time.Second, func() { conn.Close() })
+	var timedOut atomic.Bool
+	timeout := time.AfterFunc(45*time.Second, func() { timedOut.Store(true); conn.Close() })
 	defer timeout.Stop()
 	c := imapclient.New(conn, nil)
 	if err = c.WaitGreeting(); err != nil {
 		c.Close()
+		if timedOut.Load() && ctx.Err() == nil {
+			return nil, nil, context.DeadlineExceeded
+		}
 		return nil, nil, err
 	}
 	if err = c.Login(auth.Email, auth.Password).Wait(); err != nil {
 		c.Close()
+		if timedOut.Load() && ctx.Err() == nil {
+			return nil, nil, context.DeadlineExceeded
+		}
 		var status *imap.Error
 		if errors.As(err, &status) && status.Type == imap.StatusResponseTypeNo {
 			return nil, nil, errLogin
@@ -172,6 +215,9 @@ func (s *relay) connect(ctx context.Context, auth login) (*imapclient.Client, *i
 	sel, err := c.Select("INBOX", &imap.SelectOptions{ReadOnly: true}).Wait()
 	if err != nil || sel.UIDValidity == 0 || sel.NumMessages > 100000 {
 		c.Close()
+		if err != nil && timedOut.Load() && ctx.Err() == nil {
+			return nil, nil, context.DeadlineExceeded
+		}
 		return nil, nil, errInbox
 	}
 	return c, sel, nil
@@ -180,14 +226,19 @@ func (s *relay) connect(ctx context.Context, auth login) (*imapclient.Client, *i
 // Fetch inexpensive flags first. Reuse headers only within a UIDVALIDITY epoch.
 func (s *relay) scan(w *worker, c *imapclient.Client, sel *imap.SelectData) (*index, error) {
 	account := accountID(w.auth.Email)
-	w.update(func(p *progress) { p.State = "Indexing"; p.Total = int(sel.NumMessages); p.Headers = 0 })
+	var snap progress
+	w.update(func(p *progress) { p.State = "Indexing"; p.Total = int(sel.NumMessages); p.Headers = 0; snap = *p })
+	s.log().syncIndexing(snap)
 	var previous index
 	if raw, err := s.store.getMail(account); err == nil {
 		if json.Unmarshal(raw, &previous) != nil {
 			return nil, errSealed
 		}
 	} else if !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
+		if errors.Is(err, errSealed) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %w", errStorage, err)
 	}
 	known := make(map[imap.UID][]byte)
 	if previous.Validity == sel.UIDValidity {
@@ -251,7 +302,9 @@ func (s *relay) scan(w *worker, c *imapclient.Client, sel *imap.SelectData) (*in
 			current.Rows[i].Header = b
 			delete(missing, m.UID)
 		}
-		w.update(func(p *progress) { p.Headers = len(current.Rows) - len(missing) })
+		var batch progress
+		w.update(func(p *progress) { p.Headers = len(current.Rows) - len(missing); batch = *p })
+		s.log().syncIndexing(batch)
 		ids = ids[n:]
 	}
 	if len(missing) > 0 {
@@ -272,7 +325,7 @@ func (s *relay) scan(w *worker, c *imapclient.Client, sel *imap.SelectData) (*in
 	}
 	current.revision = fingerprint(raw)
 	if err = s.store.putMail(account, raw); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", errStorage, err)
 	}
 	return current, nil
 }
@@ -288,7 +341,10 @@ func (s *relay) download(c *imapclient.Client, key string, m entry) ([]byte, err
 	for _, got := range messages {
 		if got.UID == m.UID && len(got.BodySection) == 1 && int64(len(got.BodySection[0].Bytes)) == m.Size {
 			b := got.BodySection[0].Bytes
-			return b, s.store.putMail(key, b)
+			if err := s.store.putMail(key, b); err != nil {
+				return nil, fmt.Errorf("%w: %w", errStorage, err)
+			}
+			return b, nil
 		}
 	}
 	return nil, errInbox
@@ -302,6 +358,8 @@ func pause(ctx context.Context, d time.Duration) bool {
 	}
 }
 func (s *relay) cycle(w *worker) error {
+	w.update(func(p *progress) { p.State = "Connecting" })
+	s.log().syncConnecting()
 	c, sel, err := s.connect(w.ctx, w.auth)
 	if err != nil {
 		return err
@@ -316,20 +374,20 @@ func (s *relay) cycle(w *worker) error {
 	account := accountID(w.auth.Email)
 	rows, err := s.store.db.Query("SELECT id FROM gmail WHERE id LIKE ?", fmt.Sprintf("%s/%d/%%", account, idx.Validity))
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errStorage, err)
 	}
 	have := make(map[string]bool)
 	for rows.Next() {
 		var key string
 		if err = rows.Scan(&key); err != nil {
 			rows.Close()
-			return err
+			return fmt.Errorf("%w: %w", errStorage, err)
 		}
 		have[key] = true
 	}
 	rows.Close()
 	if err = rows.Err(); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errStorage, err)
 	}
 	var pending []entry
 	p := progress{Revision: idx.revision, Validity: idx.Validity, State: "Syncing", Total: len(idx.Rows), Headers: len(idx.Rows)}
@@ -347,8 +405,9 @@ func (s *relay) cycle(w *worker) error {
 	w.report = p
 	w.mu.Unlock()
 	w.events.signal()
+	s.log().syncScanComplete(p, len(pending))
 	w.finishScan(idx)
-	deadline := time.Now().Add(5 * time.Minute)
+	deadline := time.Now().Add(s.gmail.getPollInterval())
 	// UIDs reflect restoration order. Prefer recent dates while preserving UID search in snapshot.
 	for _, m := range sortedHeaders(pending) {
 		if time.Now().After(deadline) {
@@ -373,7 +432,7 @@ func (s *relay) cycle(w *worker) error {
 		id := bodyID(account, idx.Validity, m.UID)
 		var exists int
 		if err = s.store.db.QueryRow("SELECT EXISTS(SELECT 1 FROM gmail WHERE id=?)", id).Scan(&exists); err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errStorage, err)
 		}
 		if exists == 0 {
 			if _, err = s.download(c, id, m); err != nil {
@@ -381,35 +440,52 @@ func (s *relay) cycle(w *worker) error {
 			}
 			w.nextBody = time.Now().Add(max(2*time.Second, time.Duration(m.Size)*time.Second/(16<<10)))
 		}
-		w.update(func(p *progress) { p.Stored++ })
+		var snap progress
+		w.update(func(p *progress) { p.Stored++; snap = *p })
+		s.log().syncDownloading(snap)
 		select {
 		case <-w.refresh:
 			return nil
 		default:
 		}
 	}
+	snap, _ := w.status()
+	wait := max(0, time.Until(deadline))
+	s.log().syncUpToDate(snap, wait)
 	w.update(func(p *progress) { p.State = "Up to date" })
 	select {
 	case <-w.ctx.Done():
 	case <-w.refresh:
-	case <-time.After(time.Until(deadline)):
+	case <-time.After(wait):
 	}
 	return nil
 }
 func (s *relay) background(w *worker) {
-	defer close(w.finished)
-	defer w.stop()
-	retry := time.Minute
+	stopReason := "stopped"
+	defer func() {
+		s.log().backgroundStop(stopReason)
+		w.stop()
+		close(w.finished)
+	}()
+	retryInitial := s.gmail.getRetryInitial()
+	retryMax := s.gmail.getRetryMax()
+	retry := retryInitial
 	for w.ctx.Err() == nil {
 		err := s.cycle(w)
 		if w.ctx.Err() != nil {
 			return
 		}
 		if err == nil {
-			retry = time.Minute
+			retry = retryInitial
 			continue
 		}
 		refused := errors.Is(err, errLogin)
+		if refused {
+			stopReason = "auth_refused"
+			s.log().syncFailed(err, 0, true)
+		} else {
+			s.log().syncFailed(err, retry, false)
+		}
 		w.update(func(p *progress) {
 			p.State = "Retrying"
 			if refused {
@@ -426,7 +502,7 @@ func (s *relay) background(w *worker) {
 		case <-w.refresh:
 		case <-time.After(retry):
 		}
-		retry = min(15*time.Minute, retry*2)
+		retry = min(retryMax, retry*2)
 	}
 }
 func (s *relay) gmailAPI(out http.ResponseWriter, r *http.Request, key string) {
@@ -472,6 +548,9 @@ func (s *relay) gmailAPI(out http.ResponseWriter, r *http.Request, key string) {
 		Limit           int
 	}
 	if json.NewDecoder(http.MaxBytesReader(out, r.Body, 32<<10)).Decode(&req) != nil || (req.Page != nil && *req.Page < 0) || req.Email == "" || len(req.Email) > 320 || strings.ContainsAny(req.Email, "\x00\r\n") {
+		if key == "gmail-start" {
+			s.log().gmailStartRejected("invalid_input")
+		}
 		bad(400)
 		return
 	}
@@ -523,22 +602,29 @@ func (s *relay) gmailAPI(out http.ResponseWriter, r *http.Request, key string) {
 		s.store.writeIndex(r.Context(), out, &idx, req.Page, req.Email, req.KnownUIDs)
 	case "gmail-start":
 		if len(req.Password) != 16 || strings.ContainsAny(req.Password, "\x00\r\n") {
+			s.log().gmailStartRejected("invalid_input")
 			bad(400)
 			return
 		}
 		w, ticket := s.startGmail(login{req.Email, req.Password})
+		timer := time.NewTimer(s.gmail.getStartTimeout())
+		defer timer.Stop()
 		select {
 		case <-ticket.done:
 		case <-r.Context().Done():
+			s.log().gmailStartFailed("canceled")
 			return
 		case <-w.ctx.Done():
+			s.log().gmailStartFailed("stopped")
 			bad(503)
 			return
-		case <-time.After(150 * time.Second):
+		case <-timer.C:
+			s.log().gmailStartTimeout()
 			bad(503)
 			return
 		}
 		if ticket.value == nil {
+			s.log().gmailStartFailed("scan_failed")
 			bad(503)
 			return
 		}

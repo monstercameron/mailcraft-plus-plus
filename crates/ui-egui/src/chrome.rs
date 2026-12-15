@@ -593,7 +593,13 @@ pub fn status_bar(app: &mut MailApp, ui: &mut Ui) {
                                     ctx.request_repaint();
                                 }
                             } else {
-                                line.on_hover_text("Gmail downloads in the background. MailCraft saves to encrypted SQLite.");
+                                line.on_hover_text(format!("{text}\nUse Home › Connect Gmail to add an account or Sync Inbox to resume downloads."));
+                            }
+                            if ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("gmail-sync-active"))).unwrap_or(false) {
+                                let (rect, response) = ui.allocate_exact_size(vec2(15., 15.), Sense::hover());
+                                crate::software::spinner_at(ui, rect, Some(t.accent_text));
+                                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, &text));
+                                response.on_hover_text(&text);
                             }
                             ui.add_space(10.);
                         }

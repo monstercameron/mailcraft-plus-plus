@@ -135,6 +135,12 @@ Set these values on the server, then recreate the container. For the native prev
 
 MailCraft builds prompts and validates typed Jev answers. The Go relay controls provider URLs, models and keys, strips site credentials and refuses redirects. It requests text-only OpenAI responses with storage disabled. Review [OpenAI data controls](https://developers.openai.com/api/docs/guides/your-data) and [TypeSafe retention settings](https://help.typesafe.ai/articles/5974925716). Selected mail goes to the chosen provider. A custom LLM endpoint takes precedence over OpenAI. A loopback URL inside Docker refers to the container itself.
 
+## Watching Gmail sync
+
+The spinner beside the Gmail count and the animated **Sync Inbox** icon on the simplified Home ribbon reflect the current sync. A connected relay reports its phase over the authenticated WebSocket. The count shows indexed headers during the scan, then downloaded message bodies. Items too large to download stay in Gmail. **Encrypted · Saved** refers to the Go store and is independent of Gmail progress. When you see **Gmail paused**, choose **Sync Inbox** to reconnect.
+
+For a Linux deployment using Docker's journald driver with the tag `personal-mail`, run `journalctl -t personal-mail -f`. With the default Docker logging driver, use `docker compose logs --tail 50 --follow mail`. Look for `sync_scan_complete`, `sync_downloading`, `sync_up_to_date` and `sync_failed`. The relay limits repeated progress logs to one every 30 seconds per phase. Sync records contain counts, phase transitions, failure categories and retry intervals. They omit mail, credentials and account identifiers.
+
 ## Storage and recovery
 
 Go encrypts the mailbox, preferences, Gmail index and individual MIME records with AES-256-GCM before SQLite writes. SQLite structure, revision hashes, record sizes, opaque account identifiers, UIDs and timestamps remain visible. The local browser reads mail into memory using no-store requests. Old synced Cache Storage entries are retired after confirming the server copy. This does not erase historical backups, browser recovery files or operating system swap. Protect the host and browser profile. An authorized session on a running server can read mail.

@@ -303,6 +303,9 @@ impl Monitor {
             });
         }
     }
+    pub fn active(&self) -> bool {
+        !self.reset && matches!(self.progress.state.as_str(), "Connecting" | "Indexing" | "Syncing")
+    }
     pub fn reset_required(&self) -> bool {
         self.reset
     }
@@ -428,16 +431,17 @@ impl Monitor {
             return "Gmail refresh pending".into();
         }
         let p = &self.progress;
-        if !self.feed.as_ref().is_some_and(|f| f.ready) && !p.state.is_empty() {
-            return format!("Gmail · {} · reconnecting", p.state);
-        }
-        match p.state.as_str() {
-            "" => String::new(),
-            "Indexing" => format!("Indexing {} / {}", p.headers, p.total),
-            "Syncing" | "Up to date" => {
-                format!("Gmail {} / {}{}", p.stored, p.total, if p.large > 0 { format!(" ({} large)", p.large) } else { String::new() })
-            }
+        let large = if p.large > 0 { format!(" · {} too large", p.large) } else { String::new() };
+        let label = match p.state.as_str() {
+            "" => "Gmail · Checking status".to_owned(),
+            "Paused" => "Gmail paused · Use Sync Inbox".to_owned(),
+            "Connecting" => "Connecting to Gmail…".to_owned(),
+            "Indexing" => format!("Indexing Gmail · {} / {}", p.headers, p.total),
+            "Syncing" => format!("Syncing Gmail · {} / {}{large}", p.stored, p.total),
+            "Up to date" => format!("Gmail up to date · {} / {}{large}", p.stored, p.total),
+            "Retrying" => "Gmail · Waiting to retry".to_owned(),
             _ => format!("Gmail · {}", p.state),
-        }
+        };
+        if !self.feed.as_ref().is_some_and(|f| f.ready) && !p.state.is_empty() { format!("{label} · reconnecting") } else { label }
     }
 }

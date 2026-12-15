@@ -12,7 +12,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"flag"
-	"fmt"
 	"io"
 	"log"
 	"net"
@@ -50,6 +49,14 @@ type relay struct {
 	jevSlots     chan struct{}
 	identitySlot chan struct{}
 	root         string
+	syncLog      *syncLogger
+}
+
+func (s *relay) log() *syncLogger {
+	if s == nil || s.syncLog == nil {
+		return defaultSyncLogger
+	}
+	return s.syncLog
 }
 
 func upstream(addr, key string) (endpoint, error) {
@@ -95,7 +102,8 @@ func protectedRelay(root, origin string, verifier *passwordVerifier) (*relay, er
 	tr.ResponseHeaderTimeout = 60 * time.Second
 	return &relay{origin: origin, root: root, verifier: verifier, session: hex.EncodeToString(token),
 		imap: "imap.gmail.com:993", smtp: "smtp.gmail.com:465", mailDial: mailDial, slots: make(chan struct{}, 6), jevSlots: make(chan struct{}, 10), identitySlot: make(chan struct{}, 1),
-		client: &http.Client{Transport: tr, Timeout: 3 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+		client:  &http.Client{Transport: tr, Timeout: 3 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		syncLog: newSyncLogger(os.Stdout, os.Stderr)}, nil
 }
 
 func equal(a, b string) bool {
@@ -213,13 +221,13 @@ func (s *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		switch r.URL.Path {
 		case "/tunnel/imap":
-			s.pipe(w, r, s.imap)
+			s.pipe(w, r, "imap", s.imap)
 		case "/tunnel/smtp":
 			if s.receiveOnly {
 				http.Error(w, "Sending disabled", http.StatusForbidden)
 				return
 			}
-			s.pipe(w, r, s.smtp)
+			s.pipe(w, r, "smtp", s.smtp)
 		case "/tunnel/identity":
 			s.identity(w, r)
 		case "/tunnel/llm":
@@ -281,7 +289,7 @@ func (s *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, full)
 }
 
-func (s *relay) pipe(w http.ResponseWriter, r *http.Request, dst string) {
+func (s *relay) pipe(w http.ResponseWriter, r *http.Request, kind, dst string) {
 	if r.Method != "GET" {
 		w.WriteHeader(405)
 		return
@@ -296,9 +304,11 @@ func (s *relay) pipe(w http.ResponseWriter, r *http.Request, dst string) {
 	defer cancel()
 	remote, err := s.mailDial(ctx, dst)
 	if err != nil {
+		s.log().tunnelConnectFailed(kind, err)
 		_ = ws.Close(websocket.StatusInternalError, "Mail connection unavailable")
 		return
 	}
+	s.log().tunnelOpen(kind)
 	defer remote.Close()
 	stream := websocket.NetConn(ctx, ws, websocket.MessageBinary)
 	ws.SetReadLimit(128 << 10)
@@ -455,7 +465,7 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	go func() { <-ctx.Done(); _ = server.Close() }()
-	fmt.Printf("Personal mail at %s   LLM %t   Jev %t\n", *public, s.llm.address != "", s.jev.address != "")
+	s.log().startup(s.llm.address != "", s.jev.address != "", s.receiveOnly)
 	return server.ListenAndServe()
 }
 func main() {

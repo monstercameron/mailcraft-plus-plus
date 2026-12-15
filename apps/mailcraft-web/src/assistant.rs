@@ -187,7 +187,16 @@ impl Assistant {
             if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("mail-retry-save"))).is_some() {
                 crate::storage::retry();
             }
-            let remote = if gmail.is_some() { self.mirror.publish(&ctx, !app.syncing() && !self.filter.running()) } else { String::new() };
+            let syncing = gmail.is_some() && !app.offline() && (app.syncing() || self.mirror.active());
+            let remote = if gmail.is_none() {
+                "Gmail not connected".to_owned()
+            } else if app.offline() {
+                "Gmail offline".to_owned()
+            } else {
+                let status = self.mirror.publish(&ctx, !app.syncing() && !self.filter.running());
+                if app.syncing() && !self.mirror.active() { "Checking Gmail…".to_owned() } else { status }
+            };
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("gmail-sync-active"), syncing));
             let jev = if app.ui.neural_after.is_some() || self.filter.running() {
                 self.filter.status(app.ui.neural_after.is_some())
             } else {
@@ -200,7 +209,7 @@ impl Assistant {
                 _ => "Save failed · Retry",
             };
             let mode = if crate::storage::receive_only() { "Receive only" } else { "" };
-            let text = [mode, remote.as_str(), jev.as_str(), label].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("    ");
+            let text = [remote.as_str(), mode, jev.as_str(), label].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("    ");
             ctx.data_mut(|d| d.insert_temp(egui::Id::unique("personal-status"), (text, state.to_owned())));
         }
         if self.source.is_none() {

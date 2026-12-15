@@ -2671,7 +2671,11 @@ fn simple_button(app: &mut MailApp, ui: &mut Ui, t: &Tokens, b: &Button<'_>, lab
     }
     let (ink, accent, text) = if on { (t.icon, t.accent, t.text) } else { (t.text_disabled, t.text_disabled, t.text_disabled) };
     let icon = Rect::from_center_size(pos2(rect.min.x + sizes.pad + ICON / 2.0, rect.center().y), vec2(ICON, ICON));
-    icons::paint(ui.painter(), icon, item.icon, ink, accent);
+    if item.key == "web.syncInbox" && ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique("gmail-sync-active"))).unwrap_or(false) {
+        crate::software::spinner_at(ui, icon, Some(t.accent_text));
+    } else {
+        icons::paint(ui.painter(), icon, item.icon, ink, accent);
+    }
     if labelled {
         ui.painter().text(pos2(icon.max.x + sizes.label_gap, rect.center().y), Align2::LEFT_CENTER, item.name(), regular(sizes.label), text);
     }
