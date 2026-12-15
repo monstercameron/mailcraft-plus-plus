@@ -34,25 +34,7 @@ struct Target {
 
 // HTML replies store the quoted thread outside RichBody. Plain replies use a localized
 // divider inside it. Positions in the editor count characters, including paragraph breaks.
-fn author_end(plain: &str, signature: Option<usize>) -> usize {
-    let markers = mailcraft_i18n::Lang::ALL.map(|lang| lang.t("-----Original Message-----"));
-    let mut pos = 0;
-    for raw in plain.split_inclusive('\n') {
-        let line = raw.trim();
-        if signature.is_some_and(|s| pos >= s)
-            || line == "--"
-            || line.starts_with('>')
-            || line.starts_with("From:")
-            || (line.starts_with("On ") && line.ends_with("wrote:"))
-            || line.trim_matches('-').trim().eq_ignore_ascii_case("Forwarded message")
-            || markers.contains(&line)
-        {
-            break;
-        }
-        pos += raw.chars().count();
-    }
-    signature.map_or(pos, |s| pos.min(s))
-}
+use crate::author_end::author_end;
 
 impl Target {
     fn capture(app: &MailApp, id: u64) -> Result<Self, &'static str> {
@@ -196,10 +178,10 @@ fn changes_legend(ui: &mut egui::Ui, diff: &changes::Changes, tokens: &Tokens) {
     let dim = egui::text::TextFormat { font_id, color: tokens.text_dim, ..egui::text::TextFormat::default() };
     let mut job = egui::text::LayoutJob::default();
     job.append("Removed", 0.0, removed);
-    job.append(" · ", 0.0, dim.clone());
+    job.append(" Â· ", 0.0, dim.clone());
     job.append("Added", 0.0, added);
     if diff.fallback {
-        job.append(" · Large passage compared as one block.", 0.0, dim);
+        job.append(" Â· Large passage compared as one block.", 0.0, dim);
     }
     ui.add(egui::Label::new(job).wrap());
 }
@@ -298,7 +280,7 @@ impl Rewrite {
                         }
                     } else {
                         ui.spinner();
-                        ui.label("Rewriting…");
+                        ui.label("Rewritingâ€¦");
                     }
                     done = widgets::plain_button(ui, "Cancel").clicked();
                 });

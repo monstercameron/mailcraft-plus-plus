@@ -27,6 +27,7 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
 #mailcraft_shield input { background:var(--bg); border:1px solid var(--border); margin:8px 0 16px; font-size:16px; color:inherit; }
 #mailcraft_shield :focus-visible { outline:2px solid var(--blue); outline-offset:2px; }
 #mailcraft_shield button { background:var(--blue); color:var(--btn); border:0; font-weight:600; cursor:pointer; }
+#mailcraft_shield #mailcraft_passkey { margin-top:8px; background:transparent; color:var(--blue); }
 #mailcraft_shield button:hover { filter:brightness(1.07); }
 @media (prefers-color-scheme: dark) {
   #mailcraft_shield:not([hidden]) { --bg:#17181c; --surface:#25262b; --ink:#f1f2f6; --border:#454953; --blue:#8fc0ff; --btn:#0d2039; }

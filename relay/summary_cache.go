@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/emersion/go-imap/v2"
@@ -123,8 +124,25 @@ func manualSummaryCacheKey(messages []mailPrompt) string {
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
+// Model output is untrusted, including old entries in encrypted caches.
+// Preserve natural RTL text and ordinary line breaks, reject directional
+// overrides and controls that could disguise generated content.
+func safeModelText(text string) bool {
+	if !utf8.ValidString(text) {
+		return false
+	}
+	for _, r := range text {
+		switch {
+		case r == '\t' || r == '\n' || r == '\r':
+		case unicode.IsControl(r), r == '\ufffc', r >= '\u202a' && r <= '\u202e', r >= '\u2066' && r <= '\u2069':
+			return false
+		}
+	}
+	return true
+}
+
 func validSummaryText(text string, limit summaryBounds) (string, bool) {
-	if !utf8.ValidString(text) || strings.ContainsRune(text, 0) {
+	if !safeModelText(text) {
 		return "", false
 	}
 	normalized := strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")

@@ -51,6 +51,22 @@ fn build_payload_uses_translate_purpose_and_blocks_codes_and_oversized_inputs() 
 }
 
 #[test]
+fn translation_masks_contact_and_link_values_before_serialization() {
+    let req = sample_request(
+        "Contact: private@example.org",
+        "Bonjour, consultez https://example.org/invoice?t=private aujourd'hui.",
+        Detection::Foreign(Language::French),
+    );
+    let payload = build_payload(&req).unwrap();
+    let input = payload["messages"][1]["content"].as_str().unwrap();
+    assert!(input.contains("Bonjour") && input.contains("aujourd'hui"));
+    assert!(!input.contains("private") && !input.contains("example.org"));
+    assert!(req.subject.contains("private") && req.body.contains("https://"));
+    assert_eq!(parse_translation_response(r#"{"body":"hello\u202Ethere"}"#, &req), Err(INVALID));
+    assert_eq!(parse_translation_response(r#"{"body":"hello","subject":"test\u001B"}"#, &req), Err(INVALID));
+}
+
+#[test]
 fn parses_json_fenced_json_and_plain_text_responses_safely() {
     let req = sample_request("Bonjour", "Merci beaucoup pour votre message.", Detection::Foreign(Language::French));
 

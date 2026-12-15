@@ -700,6 +700,8 @@ const SETTINGS: &[&str] = &[
 ];
 
 const NEVER: &[&str] = &[
+    // Only the owner can provide feedback for learned importance.
+    "mail.important",
     // Opening an Encrypted message again may bring up the owner's PIN or passphrase prompt (#30 part 6).
     "mail.decryptAgain",
     // Which key an account Digitally signs with, and whether always (#30): the owner's alone.

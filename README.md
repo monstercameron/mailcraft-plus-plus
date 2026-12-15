@@ -4,7 +4,7 @@
 
 We built **Personal Mail** on [MailCraft](https://github.com/UCSLabs/mailcraft). It's a self-hosted web app for one Gmail account. **TypeSafe Jev** sorts incoming mail using categories you define. **GPT-6 Luna** writes two-line summaries, helps with replies and gives questionable junk a second look. You can use the inbox with both switched off.
 
-[Run it locally](#try-it-locally) · [See what changed](#what-we-changed-in-mailcraft) · [Check what goes to each model](#what-leaves-the-server) · [Deploy with Docker](#deploy-on-your-own-host) · [Version 0.4.0](VERSION)
+[Run it locally](#try-it-locally) · [Explore Smart tools](#ask-25-focused-questions-about-your-mail) · [See what changed](#what-we-changed-in-mailcraft) · [Check what goes to each model](#what-leaves-the-server) · [Deploy with Docker](#deploy-on-your-own-host) · [Version 0.5.0](VERSION)
 
 ## See the deadline before you open the email
 
@@ -71,6 +71,22 @@ Highlight a sentence in a draft and right-click **Rewrite → Shorten**.
 
 Choose **Polish**, **Shorten**, **Professional** or **Friendly**. Review the suggestion, then **Apply** or keep the original. **Ctrl+Z** undoes the change. For a new response, open **Home → Assistant → Draft reply** and edit the text you want to share before asking Luna. Use **Hide email addresses** to redact common addresses locally. Review the result before sending it to the model, especially if the email contains names or account details. **Show changes** highlights additions and strikes through removed words in a draft rewrite.
 
+## Ask 25 focused questions about your mail
+
+Open **Home → Smart tools** and choose an on-demand review of bounded loaded items or messages you select. Inspect the masked preview, then review the answer and its message citations. Smart tools do not send, file, schedule or otherwise act on your behalf.
+
+- **Inbox briefing** prioritizes mail with reasons, groups related updates across senders, finds overdue or unanswered requests, surfaces follow-ups waiting on others and answers free-text questions with message references.
+- **Conversation review** builds a timeline, separates decisions from proposals, compares terms, lists unresolved questions and owners, and extracts commitments and dates.
+- **Reading cards** review bills, subscriptions, shipments, itinerary changes and account-security notices.
+- **Draft review** finds unanswered questions, assesses tone, flags unsupported claims, checks for missing attachments by count and type, and reviews recipient privacy.
+- **Reply planning** compares options with different commitments, drafts clarifications, suggests meeting times in local free windows, prepares agendas and writes handoff briefs.
+
+Smart tools send only the bounded message context needed for the selected review through Go to the configured model. MailCraft masks common addresses, links, long number runs and recognizable credential patterns locally before showing the preview. This is best effort, not a guarantee that every personal detail is removed. Attachments are not included.
+
+## Learned Important
+
+Use **Important** to mark or unmark one message. A six-second countdown gives you time to choose **Only this message**. You can add an optional **Why?** note and choose whether the rule should match similar mail or all future mail from that sender. If you continue, the configured assistant receives one masked excerpt from this message, your mark or unmark choice and your optional reason. MailCraft saves an inspectable rule and checks future messages locally. Review or remove rules by right-clicking **Important**. This learning changes only Personal Mail and leaves Gmail unchanged.
+
 ## Small things that save a trip out of the inbox
 
 - A verification code shows its approximate age. A code from yesterday and one from a minute ago can look identical.
@@ -98,6 +114,18 @@ We kept the Rust mail engine, command ribbon, reading pane and rule system. We a
 - **Background filing.** Up to ten Jev requests run concurrently. Each has a 30-second timeout. Failed incoming jobs retry after 3, 9, 27 seconds and so on, up to a 15-minute interval. The encrypted queue survives a reload.
 - **One activity indicator per message.** Hover the spinner beside a sender to see which jobs are running, even when filtering and summarizing overlap. A quiet footer notice flags exhausted AI credits.
 
+### Security and privacy controls
+
+Open **/security** on a password-protected HTTPS installation to manage optional safeguards.
+
+- Add **passkeys** for sign-in with Windows Hello, Face ID, a fingerprint or a security key. Or enable **authenticator-app two-step verification** for password sign-in. One-use recovery codes help if the authenticator is unavailable.
+- Review active sessions on other devices and revoke a session you no longer recognize. The page also shows recent security events with coarse device labels. Audit entries omit names, email addresses, network addresses, raw browser strings and session tokens.
+- Connect Google Drive for **daily encrypted database backups**. Personal Mail verifies each upload and retains the newest three verified copies for that installation. You still need a separate safe copy of the mail encryption key to restore a backup.
+- Turn on **extra encryption for mailbox and preferences in browser-to-relay sync**. This protects those sync payloads beyond HTTPS. The relay can still read the data. Sign-in, attachment transfers, Gmail downloads and AI requests continue to rely on HTTPS.
+- Operators can configure **sealed startup mode** so the relay waits for the owner to unlock an encrypted vault before opening the mail store and provider credentials. It requires HTTPS and an owner password. This adds a startup lock. The running relay can still read mail.
+
+AI sharing also gets a local minimization pass. Common email addresses, links, long numeric strings and recognizable credential patterns are masked before selected excerpts are sent. The matching is best effort. Review the preview and redact more when needed. This does not promise that all personal information is removed.
+
 **Current limits** · One owner, one editing tab at a time. Gmail holds the original Inbox messages. Read, starred and answered flags can sync back. Your custom folders, rules, drafts and summaries live in the encrypted store. [Read the storage and recovery guide](PERSONAL-MAIL.md#storage-and-recovery).
 
 ## What leaves the server
@@ -107,11 +135,14 @@ Leave provider keys unset to use the client without AI. To enable a feature, set
 | Feature | Recipient and input |
 | --- | --- |
 | Category suggestions | Runs in the browser on loaded mail. No provider request. |
-| Neural Mail Filter | TypeSafe Jev gets category guidance, sender, subject and up to 2,400 characters of visible text. Set `TYPESAFE_API_KEY`. |
-| Optional second opinion | OpenAI Luna gets the sender, subject and same excerpt for borderline junk. Set `OPENAI_API_KEY`. |
-| Summaries, rewrites and reply drafts | By default, OpenAI Luna gets the subject and up to 4,800 characters per visible list item in **Summary** mode, or the text submitted through the assistant. Set `OPENAI_API_KEY`. |
+| Neural Mail Filter | TypeSafe Jev gets category guidance, sender domain and role, subject and up to 2,400 characters of visible text. Common addresses and links are masked locally. Set `TYPESAFE_API_KEY`. |
+| Optional second opinion | OpenAI Luna gets the sender domain and role, subject and minimized excerpt for borderline junk. Set `OPENAI_API_KEY`. |
+| Summaries, rewrites and reply drafts | By default, OpenAI Luna gets the minimized subject and up to 4,800 characters per visible list item in **Summary** mode, or the text submitted through the assistant. Assistant text can be reviewed and redacted first. Set `OPENAI_API_KEY`. |
+| Smart tools | On-demand reviews send bounded context from loaded items or messages you select to the configured model after local masking. The preview shows what will be shared. Outputs cite source messages for review. |
+| Identity Scanner | OpenAI Luna receives a professional display name, business domain, topic and address-comparison flags for eligible first contacts. It does not receive the full email address, message body or subject for this lookup. Set `OPENAI_API_KEY`. |
+| Learned Important | The configured assistant receives one masked excerpt from the message you marked or unmarked, that choice and any optional reason. It does not receive other messages for this rule. Future messages are checked locally. |
 
-Attachments stay out of model requests. The relay encrypts cached message data with AES-256-GCM before writing to SQLite. A running server can read it, and some metadata remains visible on disk. Protect the host, browser session and backups.
+Attachments stay out of model requests. Local masking is best effort and cannot promise that all personal details or secrets are removed. The relay encrypts cached message data with AES-256-GCM before writing to SQLite. A running server can read it, and some metadata remains visible on disk. Protect the host, browser session and backups.
 
 ## Try it locally
 

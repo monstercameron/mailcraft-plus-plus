@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/mail"
 	"net/url"
-	"os"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -218,7 +217,7 @@ func gmailSenderFromEnv(getenv func(string) string) (*gmailSender, error) {
 }
 
 func (s *relay) configureGmailSend() error {
-	lookup := os.Getenv
+	lookup := s.configEnv
 	if _, ok := s.gmailConsentEnvConfig(); ok {
 		token := s.gmailRefreshToken()
 		if token != "" {
@@ -226,9 +225,9 @@ func (s *relay) configureGmailSend() error {
 				if name == "GMAIL_REFRESH_TOKEN" {
 					return token
 				}
-				return os.Getenv(name)
+				return s.configEnv(name)
 			}
-		} else if os.Getenv("GMAIL_REFRESH_TOKEN") == "" {
+		} else if s.configEnv("GMAIL_REFRESH_TOKEN") == "" {
 			// The owner has not yet authorized this client.
 			return nil
 		}

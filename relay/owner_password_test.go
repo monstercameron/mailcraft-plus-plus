@@ -44,6 +44,7 @@ func TestMountedOwnerReset(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		testFactorDB(t, s)
 		return s
 	}
 	jsonPass := func(s string) string { return fmt.Sprintf(`{"password":%q}`, s) }

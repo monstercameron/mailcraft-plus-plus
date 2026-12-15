@@ -35,6 +35,8 @@ def main():
     os.umask(0o077)
     if AUTH.parent.is_symlink() or AUTH.is_symlink() or TARGET.is_symlink():
         sys.exit("Unexpected link in the owner credential path.")
+    if args.reset and ((AUTH / "vault.json").exists() or os.getenv("MAIL_VAULT_FILE")):
+        sys.exit("The vault must be rewrapped first. Follow the sealed storage recovery guide.")
     if args.init == TARGET.exists():
         sys.exit("Use --init for a new install or --reset for an existing owner.")
     running = subprocess.check_output([

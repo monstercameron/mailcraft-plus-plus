@@ -303,12 +303,24 @@ pub fn in_view(s: &Session) -> impl Fn(&Message) -> bool + '_ {
     move |m: &Message| folders.contains(&m.folder) != everywhere
 }
 
-/// The folders the list looks in ([`in_view`]), or, for a search of every mailbox (`true`),
-/// the folders it leaves out.
+fn important_mailbox(s: &Session) -> bool {
+    s.view.filter == Filter::Important
+        && s.view.search.trim().is_empty()
+        && s.mailbox.folder(s.view.folder).is_some_and(|f| f.kind == FolderKind::Inbox)
+}
+
+/// The folders the list looks in or, when searching everywhere, the folders it leaves out.
 fn view_folders(s: &Session) -> (bool, HashSet<Id>) {
     let mb = &s.mailbox;
     let folder = s.view.folder;
-    let scope = if Query::parse(&s.view.search).is_empty() { Scope::Folder } else { s.view.scope };
+    // The Inbox Important tab also finds priority mail already filed into a local category.
+    let scope = if important_mailbox(s) {
+        Scope::Mailbox
+    } else if Query::parse(&s.view.search).is_empty() {
+        Scope::Folder
+    } else {
+        s.view.scope
+    };
     // Deleted and junk mail stays out of a search of a whole mailbox (`account`) or of all.
     let hidden = |account: Option<Id>| -> HashSet<Id> {
         mb.folders
@@ -386,6 +398,7 @@ fn filtered(s: &Session, m: &Message, me: &[&str]) -> bool {
     match s.view.filter {
         Filter::All => true,
         Filter::Unread => !m.read,
+        Filter::Important => s.mailbox.learned_importance.important(m.id),
         Filter::Flagged => m.flag == FlagStatus::Flagged,
         Filter::Attachments => m.has_attachments(),
         Filter::ToMe => m.to.iter().any(|a| me.iter().any(|e| a.email.eq_ignore_ascii_case(e))),
@@ -429,6 +442,9 @@ fn reminders(s: &Session) -> HashMap<Id, Date> {
     due
 }
 
+#[cfg(test)]
+#[path = "learned_importance_tests.rs"]
+mod learned_importance_tests;
 #[cfg(test)]
 #[path = "mail_reminder_tests.rs"]
 mod mail_reminder_tests;
@@ -527,14 +543,19 @@ pub(crate) fn listing(
     }
 
     let due = reminders(s);
+    let priority = &mb.learned_importance;
+    let lift = !priority.marks.is_empty() && s.view.search.trim().is_empty();
     let mut promoted = Vec::new();
     if s.view.sort == SortBy::Categories {
         // Promote once even when the message normally appears in several categories.
-        if !due.is_empty() {
+        if !due.is_empty() || lift {
             shown.retain(|m| {
-                let Some(day) = due.get(&m.id) else { return true };
                 let mut row = Row::of(m, 0);
-                row.mail_reminder = Some((m.id, *day));
+                if let Some(day) = due.get(&m.id) {
+                    row.mail_reminder = Some((m.id, *day));
+                } else if !lift || !priority.important(m.id) {
+                    return true;
+                }
                 promoted.push(row);
                 false
             });
@@ -565,7 +586,7 @@ pub(crate) fn listing(
         }
         // Without a search, the rest of each conversation, in the account's other folders: a
         // reply in Sent Items is part of it (#503). (A search lists what it finds where it looks.)
-        if query.is_empty() {
+        if query.is_empty() && !important_mailbox(s) {
             elsewhere(s, &me, kept.as_deref(), (&threads, &index), &mut out, &mut kept_only);
         }
         let newest = |id: &Id| std::cmp::Reverse(mb.message(*id).map(|m| (when(m), m.id)));
@@ -592,13 +613,13 @@ pub(crate) fn listing(
 
     // Take the whole conversation, including any expanded children, before
     // ordinary headings and folded groups. Never change a message's pin or date.
-    if !due.is_empty() {
+    if !due.is_empty() || lift {
         let mut moving = false;
         out.retain(|row| {
             let mut reminder = None;
             if row.under.is_none() {
                 reminder = row.members.iter().filter_map(|id| due.get(id).map(|day| (*id, *day))).min_by_key(|(_, day)| *day);
-                moving = reminder.is_some();
+                moving = reminder.is_some() || (lift && row.members.iter().any(|id| priority.important(*id)));
             }
             if moving {
                 promoted.push(Row { mail_reminder: reminder, ..row.clone() });

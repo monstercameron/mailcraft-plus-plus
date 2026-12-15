@@ -359,7 +359,8 @@ impl Filter {
         let id = m.id;
         let key = app.session.mailbox.account(account).ok_or("Account unavailable")?.email.clone();
         let subject = m.subject.chars().take(350).collect::<String>();
-        let sender = m.from.email.chars().take(256).collect::<String>();
+        let sender = crate::ai_privacy::sender_domain(&m.from.email);
+        let role = crate::ai_privacy::sender_role(&m.from.email);
         let private = !crate::list_summaries::allowed(m);
         let excerpt = (!m.unfetched && !private).then(|| text(m));
         let identity = m.message_id.clone();
@@ -418,7 +419,13 @@ impl Filter {
                 if mailcraft_ui_egui::reading::contains_message_code(&subject, &body) {
                     return Ok((if rechecking { Vec::new() } else { vec![0.0; labels.len()] }, Screening::Scored(None)));
                 }
-                let state = json!({"sender":sender,"subject":subject,"excerpt":body});
+                // The same minimized state is used for both Jev and optional second opinions.
+                let state = json!({
+                    "sender":sender,
+                    "sender_role":role,
+                    "subject":crate::ai_privacy::minimize(&subject),
+                    "excerpt":crate::ai_privacy::minimize(&body),
+                });
                 let mut scores = Vec::new();
                 let mut spam_score = None;
                 let mut chunks = labels.chunks(15);
@@ -677,6 +684,10 @@ impl Filter {
                         .mailbox
                         .message(job.id)
                         .is_some_and(|m| Some(m.folder) == app.session.mailbox.folder_of_kind(account, FolderKind::Junk));
+                    // Match after junk review, preserving the original UID even when filed.
+                    if job.kind == JobKind::Incoming && !moved_to_junk && crate::learned_importance::arrival(app, job.id, job.epoch, job.uid) {
+                        changed = true;
+                    }
                     let moved_out = app
                         .session
                         .mailbox
@@ -1064,9 +1075,9 @@ impl Filter {
                 .on_hover_text("Requires automatic filtering and junk screening. For sensitive requests, Luna High researches the public name and domain on the company website, LinkedIn and public listings. Uses API credits.");
             if let Some(note) = self.identities.note { ui.small(note); }
             if app.ui.neural_spam && app.ui.neural_luna_review {
-                ui.weak("Jev receives sender, subject and up to 2,400 characters. Borderline messages share the same excerpt with OpenAI through Go. No attachments. Filing stays local.");
+                ui.weak("Jev receives the sender domain, role, subject and up to 2,400 characters. MailCraft masks common addresses and links before sharing. Luna sees the same excerpt for borderline junk.");
             }else{
-                ui.weak("TypeSafe Jev receives the sender, subject and up to 2,400 characters of text. Attachments stay private. Filing changes only MailCraft.");
+                ui.weak("Jev receives the sender domain, role, subject and up to 2,400 characters. MailCraft masks common addresses and links. Attachments stay private. Filing stays local.");
             }
             ui.separator();
             self.rescan_ui(app,ui);

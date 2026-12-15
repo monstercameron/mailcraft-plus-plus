@@ -46,6 +46,7 @@ func ownerFixture(t *testing.T) (*relay, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	testFactorDB(t, s)
 	t.Cleanup(func() {
 		s.owners.mu.Lock()
 		defer s.owners.mu.Unlock()

@@ -32,27 +32,33 @@ type endpoint struct {
 }
 
 type relay struct {
-	store        *storage
-	gmail        gmailSync
-	gmailSend    *gmailSender
-	consent      gmailConsentState
-	summaries    summaryFlight
-	origin       string
-	verifier     *passwordVerifier
-	owners       ownerSessions
-	session      string
-	mailDial     func(context.Context, string) (net.Conn, error)
-	imap, smtp   string
-	llm, jev     endpoint
-	llmModel     string
-	responsesAPI bool
-	receiveOnly  bool
-	client       *http.Client
-	slots        chan struct{}
-	jevSlots     chan struct{}
-	identitySlot chan struct{}
-	root         string
-	syncLog      *syncLogger
+	documentSlots chan struct{}
+	store         *storage
+	gmail         gmailSync
+	gmailSend     *gmailSender
+	consent       gmailConsentState
+	summaries     summaryFlight
+	origin        string
+	verifier      *passwordVerifier
+	owners        ownerSessions
+	session       string
+	mailDial      func(context.Context, string) (net.Conn, error)
+	imap, smtp    string
+	llm, jev      endpoint
+	llmModel      string
+	responsesAPI  bool
+	receiveOnly   bool
+	client        *http.Client
+	slots         chan struct{}
+	jevSlots      chan struct{}
+	identitySlot  chan struct{}
+	root          string
+	syncLog       *syncLogger
+	audit         securityAudit
+	factors       factorManager
+	backups       backupSchedule
+	sealed        *sealedState
+	getenv        func(string) string
 }
 
 func (s *relay) log() *syncLogger {
@@ -103,7 +109,7 @@ func protectedRelay(root, origin string, verifier *passwordVerifier) (*relay, er
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = nil
 	tr.ResponseHeaderTimeout = 60 * time.Second
-	return &relay{origin: origin, root: root, verifier: verifier, session: hex.EncodeToString(token),
+	return &relay{documentSlots: make(chan struct{}, 3), origin: origin, root: root, verifier: verifier, session: hex.EncodeToString(token),
 		imap: "imap.gmail.com:993", smtp: "smtp.gmail.com:465", mailDial: mailDial, slots: make(chan struct{}, 6), jevSlots: make(chan struct{}, 10), identitySlot: make(chan struct{}, 1),
 		client:  &http.Client{Transport: tr, Timeout: 3 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		syncLog: newSyncLogger(os.Stdout, os.Stderr)}, nil
@@ -126,7 +132,11 @@ func (s *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		deny()
 		return
 	}
-	if r.URL.Path == "/gmail/connect" || r.URL.Path == "/gmail/callback" {
+	if r.URL.Path == "/drive/connect" || r.URL.Path == "/gmail/connect" || r.URL.Path == "/gmail/callback" {
+		if r.URL.Path == "/gmail/callback" && !s.sealedReady() {
+			s.serveSealedGmailCallback(w, r)
+			return
+		}
 		s.gmailConsent(w, r)
 		return
 	}
@@ -138,6 +148,19 @@ func (s *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		deny()
 		return
 	}
+	if strings.HasPrefix(r.URL.Path, "/auth/") {
+		s.factorRoutes(w, r)
+		return
+	}
+	if r.URL.Path == "/security/sync.js" && r.Method == "GET" {
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		io.WriteString(w, privateSyncJS)
+		return
+	}
+	if r.URL.Path == "/security" || strings.HasPrefix(r.URL.Path, "/security/") {
+		s.securityCenter(w, r)
+		return
+	}
 	valid, handled, lifetime := s.authorize(w, r)
 	if handled {
 		return
@@ -147,6 +170,14 @@ func (s *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		stop := context.AfterFunc(lifetime, cancel)
 		defer func() { stop(); cancel() }()
 		r = r.WithContext(ctx)
+	}
+	if r.URL.Path == "/session/private" {
+		if !valid || lifetime == nil || r.Method != "POST" || r.Header.Get("Origin") != s.origin || r.Header.Get("X-Personal-Mail") != "1" {
+			deny()
+			return
+		}
+		s.privateSync(w, r, http.NotFound)
+		return
 	}
 	// Browser-native downloads cannot add a custom header. The same-origin
 	// session, an opaque file id and a fixed download-only route are required.
@@ -182,9 +213,13 @@ func (s *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(503)
 			return
 		}
+		slots := s.slots
+		if (key == "mailbox" || key == "preferences") && s.documentSlots != nil {
+			slots = s.documentSlots
+		}
 		select {
-		case s.slots <- struct{}{}:
-			defer func() { <-s.slots }()
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
 		default:
 			w.WriteHeader(429)
 			return
@@ -202,6 +237,10 @@ func (s *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if strings.HasPrefix(key, "gmail-") {
 			s.gmailAPI(w, r, key)
+			return
+		}
+		if lifetime != nil && (key == "mailbox" || key == "preferences") {
+			s.privateSync(w, r, func(out http.ResponseWriter, req *http.Request) { s.store.serve(out, req, key) })
 			return
 		}
 		s.store.serve(w, r, key)
@@ -435,7 +474,86 @@ func (s *relay) model(w http.ResponseWriter, r *http.Request, e endpoint) {
 	}
 }
 
+func (s *relay) close() {
+	if s == nil {
+		return
+	}
+	s.stopBackups()
+	s.gmail.stop()
+	s.owners.mu.Lock()
+	for k := range s.owners.active {
+		s.owners.revoke(k)
+	}
+	s.owners.mu.Unlock()
+	if s.sealed != nil {
+		s.sealed.close(s)
+		return
+	}
+	if s.store != nil && s.store.db != nil {
+		_ = s.store.db.Close()
+	}
+}
+
+func initRelay(root, origin, dbPath string, getenv func(string) string) (*relay, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	verifier, err := loadOwner(getenv("RELAY_PASSWORD_HASH_FILE"), getenv("RELAY_PASSWORD"))
+	if err != nil {
+		return nil, err
+	}
+	s, err := protectedRelay(root, origin, verifier)
+	if err != nil {
+		return nil, err
+	}
+	s.getenv = getenv
+	s.audit.path = securityAuditPath(dbPath)
+	switch getenv("MAIL_RECEIVE_ONLY") {
+	case "1":
+		s.receiveOnly = true
+	case "", "0":
+	default:
+		return nil, errors.New("MAIL_RECEIVE_ONLY must be 0 or 1")
+	}
+	if vaultPath := getenv("MAIL_VAULT_FILE"); vaultPath != "" {
+		if err := s.enableSealed(vaultPath, dbPath); err != nil {
+			return nil, err
+		}
+		return s, nil
+	}
+	master, err := loadKey(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	s.store, err = openStorage(dbPath, master)
+	if err == nil {
+		s.prepareBackups(dbPath, master)
+	}
+	clear(master)
+	if err != nil {
+		return nil, err
+	}
+	if err = s.configureMailModel(); err != nil {
+		s.close()
+		return nil, err
+	}
+	if err = s.configureGmailSend(); err != nil {
+		s.close()
+		return nil, err
+	}
+	if key := getenv("TYPESAFE_API_KEY"); key != "" {
+		s.jev = endpoint{"https://api.typesafe.ai/v1/systemone", key}
+	}
+	return s, nil
+}
+
 func run() error {
+	if len(os.Args) == 3 && os.Args[1] == "warm-inbox" {
+		return warmCache(context.Background(), os.Args[2], os.Stdin, os.Stdout)
+	}
+	if len(os.Args) > 1 && os.Args[1] == "restore-backup" {
+		return runDriveBackupRestoreCLI(os.Args[2:], os.Stdout, os.Stderr)
+	}
 	addr := flag.String("listen", "127.0.0.1:8772", "Loopback listener")
 	root := flag.String("root", "dist/web", "Compiled site")
 	public := flag.String("origin", os.Getenv("MAIL_ORIGIN"), "Exact browser origin (HTTPS outside loopback)")
@@ -452,42 +570,12 @@ func run() error {
 	if *public == "" {
 		*public = "http://" + *addr
 	}
-	verifier, err := loadOwner(os.Getenv("RELAY_PASSWORD_HASH_FILE"), os.Getenv("RELAY_PASSWORD"))
+	s, err := initRelay(*root, *public, *dbPath, os.Getenv)
 	if err != nil {
 		return err
 	}
-	s, err := protectedRelay(*root, *public, verifier)
-	if err != nil {
-		return err
-	}
-	switch os.Getenv("MAIL_RECEIVE_ONLY") {
-	case "1":
-		s.receiveOnly = true
-	case "", "0":
-	default:
-		return errors.New("MAIL_RECEIVE_ONLY must be 0 or 1")
-	}
-	master, err := loadKey(*dbPath)
-	if err != nil {
-		return err
-	}
-	s.store, err = openStorage(*dbPath, master)
-	clear(master)
-	if err != nil {
-		return err
-	}
-	defer s.store.db.Close()
-	defer s.gmail.stop()
-	err = s.configureMailModel()
-	if err != nil {
-		return err
-	}
-	if err = s.configureGmailSend(); err != nil {
-		return err
-	}
-	if key := os.Getenv("TYPESAFE_API_KEY"); key != "" {
-		s.jev = endpoint{"https://api.typesafe.ai/v1/systemone", key}
-	}
+	defer s.close()
+	s.startBackups()
 	server := &http.Server{Addr: *addr, Handler: s, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, WriteTimeout: 4 * time.Minute, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()

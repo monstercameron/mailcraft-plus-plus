@@ -26,6 +26,7 @@ thread_local! {
     static SESSION: RefCell<Option<Status>> = const { RefCell::new(None) };
     static HARD_STOP:Cell<f64>=const {Cell::new(0.)};
     static DEADLINE: Cell<f64> = const { Cell::new(0.) };
+    static NEXT_CHECK: Cell<f64> = const { Cell::new(0.) };
     static NEXT_TOUCH: Cell<f64> = const { Cell::new(0.) };
     static COVERED: Cell<bool> = const { Cell::new(false) };
     static LOCKED: Cell<bool> = const { Cell::new(false) };
@@ -154,6 +155,7 @@ fn local() -> bool {
 fn remember(s: Status) {
     HARD_STOP.set(now() + 1000. * f64::from(s.absolute_remaining_seconds));
     DEADLINE.set((now() + 1000. * f64::from(s.idle_remaining_seconds.min(s.idle_seconds))).min(HARD_STOP.get()));
+    NEXT_CHECK.set(now() + 30000.);
     NEXT_TOUCH.set(0.);
     SESSION.set(Some(s));
 }
@@ -212,14 +214,23 @@ fn unlock() {
     if value.is_empty() {
         return;
     }
+    let code = element("mailcraft_code")
+        .and_then(|v| v.dyn_into::<HtmlInputElement>().ok())
+        .map(|v| {
+            let code = v.value();
+            v.set_value("");
+            code
+        })
+        .unwrap_or_default();
     AUTHORIZING.set(true);
     shield("Unlockingâ€¦", false);
     spawn_local(async move {
-        let body = serde_json::json!({"password":value}).to_string();
+        let body = serde_json::json!({"password":value,"code":code}).to_string();
         let result = request("/session/login", Some(body)).await;
         AUTHORIZING.set(false);
         match result.map(|(r, _)| r.status()) {
             Ok(204) => {
+                hidden("mailcraft_second", true);
                 if let Ok(s) = status().await
                     && s.lockable
                 {
@@ -232,7 +243,11 @@ fn unlock() {
                 }
             }
             Ok(429) => shield("Too many attempts. Please wait before trying again.", true),
-            Ok(401) => shield("Incorrect owner password. Try again.", true),
+            Ok(428) => {
+                hidden("mailcraft_second", false);
+                shield("Enter your password and an authenticator or recovery code.", true);
+            }
+            Ok(401) => shield("Password or code did not match. Try again.", true),
             _ => shield("Could not reach the server. Reconnect and try again.", true),
         }
     });
@@ -312,6 +327,42 @@ pub async fn install() -> Result<(), ()> {
         e.prevent_default();
         unlock();
     })?;
+    if let Some(button) = element("mailcraft_passkey") {
+        listen(&button, "click", |_| {
+            if !LOCKED.get() || REVOCATION_DUE.get() || AUTHORIZING.replace(true) {
+                return;
+            }
+            if let Some(field) = input() {
+                field.set_value("");
+            }
+            if let Some(field) = element("mailcraft_code").and_then(|e| e.dyn_into::<HtmlInputElement>().ok()) {
+                field.set_value("");
+            }
+            shield("Waiting for your passkey...", false);
+            spawn_local(async {
+                let future = js_sys::Reflect::get(&js_sys::global(), &"mailPasskeySignIn".into())
+                    .ok()
+                    .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
+                    .and_then(|f| f.call0(&js_sys::global()).ok())
+                    .and_then(|p| p.dyn_into::<js_sys::Promise>().ok());
+                if let Some(p) = future
+                    && JsFuture::from(p).await.is_ok()
+                    && let Ok(s) = status().await
+                    && s.lockable
+                {
+                    remember(s);
+                    AUTHORIZING.set(false);
+                    LOCKED.set(false);
+                    hidden("mailcraft_second", true);
+                    crate::storage::retry();
+                    reveal();
+                } else {
+                    AUTHORIZING.set(false);
+                    shield("Passkey unavailable. Try again or use your password.", true);
+                }
+            });
+        })?;
+    }
     // eframe listens on document for keyboard and clipboard events.
     for name in ["keydown", "keyup", "paste", "copy", "cut", "input"] {
         listen(&form, name, |e| e.stop_propagation())?;
@@ -357,6 +408,20 @@ pub async fn install() -> Result<(), ()> {
         if REVOCATION_DUE.get() && now() >= RETRY_AT.get() {
             revoke();
         }
+        // Remote revocation must hide an idle tab too. Status never extends the session.
+        if !covered() && visible() && !LOCKED.get() && now() >= NEXT_CHECK.get() {
+            NEXT_CHECK.set(now() + 30000.);
+            let generation = GENERATION.get();
+            spawn_local(async move {
+                let result = status().await;
+                if generation == GENERATION.get()
+                    && !LOCKED.get()
+                    && !result.is_ok_and(|s| SESSION.with_borrow(|old| old.as_ref().is_some_and(|v| v.session_id == s.session_id)))
+                {
+                    lock();
+                }
+            });
+        }
         if !LOCKED.get() && now() >= DEADLINE.get() {
             lock();
         }
@@ -373,6 +438,15 @@ pub fn action(ctx: &egui::Context, app: &mut mailcraft_ui_egui::MailApp) {
     REPAINT.with_borrow_mut(|r| {
         r.get_or_insert_with(|| ctx.clone());
     });
+    if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("personal-security"))).is_some() {
+        if protected()
+            && let Some(w) = web_sys::window()
+        {
+            let _ = w.open_with_url_and_target_and_features("/security", "_blank", "noopener,noreferrer");
+        } else {
+            app.status("Enable owner sign-in to manage security settings.");
+        }
+    }
     if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("personal-lock"))).is_some() {
         if protected() {
             lock()

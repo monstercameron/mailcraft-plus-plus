@@ -343,6 +343,31 @@ func reminderPins(doc *mailboxDoc, pins map[uint64]bool, now time.Time) {
 	}
 }
 
+// Include a bounded number of off-page priority messages in the first view.
+// Keep their canonical slots so unmarking restores the regular page on reload.
+func importantPins(doc *mailboxDoc, pins map[uint64]bool) {
+	raw := doc.fields["learnedImportance"]
+	if len(raw) == 0 {
+		return
+	}
+	var data struct {
+		Marks map[uint64]struct{ Important bool }
+	}
+	if json.Unmarshal(raw, &data) != nil || len(data.Marks) > 32768 {
+		return
+	}
+	left := 32
+	for _, slot := range doc.slots[min(inboxPageSize, len(doc.slots)):] {
+		if slot.id != 0 && !pins[slot.id] && data.Marks[slot.id].Important {
+			pins[slot.id] = true
+			left--
+			if left == 0 {
+				break
+			}
+		}
+	}
+}
+
 func project(base []byte, rev string, page int) (*pageView, error) {
 	doc, e := parseDoc(base)
 	if e != nil {
@@ -408,6 +433,7 @@ func project(base []byte, rev string, page int) (*pageView, error) {
 	}
 	if page == 0 {
 		reminderPins(doc, pins, time.Now())
+		importantPins(doc, pins)
 	}
 	for i, m := range doc.slots {
 		if (i < a || i >= b) && !pins[m.id] {

@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/mail"
 	"sort"
 	"strings"
 	"sync"
@@ -330,6 +332,30 @@ func (s *relay) scan(w *worker, c *imapclient.Client, sel *imap.SelectData) (*in
 	return current, nil
 }
 
+// A complete BODY.PEEK[] literal may differ slightly from RFC822.SIZE.
+// The decoder validates framing. Require the same UID and Message-ID.
+func matchesLiteral(m entry, data []byte) bool {
+	n := int64(len(data))
+	if n <= 0 || n > bodyLimit {
+		return false
+	}
+	if n == m.Size {
+		return true
+	}
+	if n > m.Size+4096 || n < m.Size-4096 {
+		return false
+	}
+	expected, err := mail.ReadMessage(bytes.NewReader(m.Header))
+	if err != nil {
+		return false
+	}
+	actual, err := mail.ReadMessage(bytes.NewReader(data))
+	if err != nil {
+		return false
+	}
+	id := expected.Header.Get("Message-ID")
+	return id != "" && id == actual.Header.Get("Message-ID")
+}
 func (s *relay) download(c *imapclient.Client, key string, m entry) ([]byte, error) {
 	if m.Size <= 0 || m.Size > bodyLimit {
 		return nil, errInbox
@@ -339,7 +365,7 @@ func (s *relay) download(c *imapclient.Client, key string, m entry) ([]byte, err
 		return nil, err
 	}
 	for _, got := range messages {
-		if got.UID == m.UID && len(got.BodySection) == 1 && int64(len(got.BodySection[0].Bytes)) == m.Size {
+		if got.UID == m.UID && len(got.BodySection) == 1 && matchesLiteral(m, got.BodySection[0].Bytes) {
 			b := got.BodySection[0].Bytes
 			if err := s.store.putMail(key, b); err != nil {
 				return nil, fmt.Errorf("%w: %w", errStorage, err)

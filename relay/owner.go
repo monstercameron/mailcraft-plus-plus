@@ -22,6 +22,9 @@ const (
 )
 
 type ownerSession struct {
+	channel         *privateChannel
+	started         time.Time
+	label           string
 	id              string // Public generation identifier, never used as a credential.
 	until, hardStop time.Time
 	ctx             context.Context
@@ -75,14 +78,16 @@ func (s *relay) login(w http.ResponseWriter, r *http.Request, key [32]byte) {
 	}
 	var creds struct {
 		Password string `json:"password"`
+		Code     string `json:"code"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 8192)
 	if form {
-		if r.ParseForm() != nil || len(r.PostForm["password"]) != 1 {
+		if r.ParseForm() != nil || len(r.PostForm["password"]) != 1 || len(r.PostForm["code"]) > 1 {
 			http.Error(w, "Invalid sign-in", 400)
 			return
 		}
 		creds.Password = r.PostForm.Get("password")
+		creds.Code = r.PostForm.Get("code")
 	} else {
 		dec := json.NewDecoder(r.Body)
 		dec.DisallowUnknownFields()
@@ -104,18 +109,44 @@ func (s *relay) login(w http.ResponseWriter, r *http.Request, key [32]byte) {
 		a.reset = now.Add(time.Minute)
 	}
 	if a.failures >= 5 {
+		s.recordSecurity("login_throttled", r)
 		w.Header().Set("Retry-After", "60")
 		loginError(w, form, 429, "Too many attempts. Try again in a minute.")
 		return
 	}
 	if !s.verifier.matches(creds.Password) {
 		a.failures++
+		s.recordSecurity("login-rejected", r)
 		loginError(w, form, 401, "That password didn’t match. Try again.")
 		return
 	}
+	if err := s.unlockSealed(creds.Password); err != nil {
+		loginError(w, form, 503, "Could not unlock mailbox storage. Check the server configuration.")
+		return
+	}
+	method, status := s.passwordFactor(r.Context(), creds.Code)
+	switch status {
+	case 428:
+		loginError(w, form, status, "Enter your password and an authenticator or recovery code.")
+		return
+	case 401:
+		a.failures++
+		s.recordSecurity("login-rejected", r)
+		loginError(w, form, status, "Enter a fresh authenticator code or an unused recovery code.")
+		return
+	case 200:
+		s.issueOwnerSession(w, r, key, form, method)
+	default:
+		loginError(w, form, 503, "Sign-in settings unavailable. Try again later.")
+	}
+}
+
+// Requires owners.attempt. All sign-in methods rotate the session.
+func (s *relay) issueOwnerSession(w http.ResponseWriter, r *http.Request, key [32]byte, form bool, method string) {
+	a := &s.owners
+	now := time.Now()
 	a.failures = 0
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.active == nil {
 		a.active = make(map[[32]byte]*ownerSession)
 	}
@@ -138,9 +169,11 @@ func (s *relay) login(w http.ResponseWriter, r *http.Request, key [32]byte) {
 	value := hex.EncodeToString(token[:])
 	digest := sha256.Sum256([]byte(value))
 	ctx, cancel := context.WithCancel(context.Background())
-	entry := &ownerSession{id: hex.EncodeToString(id[:]), until: now.Add(sessionIdle), hardStop: now.Add(sessionLifetime), ctx: ctx, cancel: cancel}
+	entry := &ownerSession{label: deviceLabel(r), started: now, id: hex.EncodeToString(id[:]), until: now.Add(sessionIdle), hardStop: now.Add(sessionLifetime), ctx: ctx, cancel: cancel}
 	a.active[digest] = entry
 	a.schedule(digest, entry)
+	a.mu.Unlock()
+	s.recordSecurity("login-"+method, r)
 	http.SetCookie(w, s.cookie(value))
 	if form {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -192,7 +225,7 @@ func (s *relay) authorize(w http.ResponseWriter, r *http.Request) (valid, handle
 	} else {
 		valid = err == nil && equal(cookie.Value, s.session)
 	}
-	if !operation {
+	if !operation || path == "/session/private" {
 		return valid, false, lifetime
 	}
 	if r.Header.Get("X-Personal-Mail") != "1" || (r.Header.Get("Origin") != "" && r.Header.Get("Origin") != s.origin) {
@@ -225,6 +258,7 @@ func (s *relay) authorize(w http.ResponseWriter, r *http.Request) (valid, handle
 		w.WriteHeader(204)
 	} else if path == "/session/lock" {
 		a.revoke(key)
+		s.recordSecurity("logout", r)
 		expired := s.cookie("")
 		expired.MaxAge = -1
 		http.SetCookie(w, expired)

@@ -159,6 +159,29 @@ The spinner beside the Gmail count and the animated **Sync Inbox** icon on the s
 
 For a Linux deployment using Docker's journald driver with the tag `personal-mail`, run `journalctl -t personal-mail -f`. With the default Docker logging driver, use `docker compose logs --tail 50 --follow mail`. Look for `sync_scan_complete`, `sync_downloading`, `sync_up_to_date` and `sync_failed`. The relay limits repeated progress logs to one every 30 seconds per phase. Sync records contain counts, phase transitions, failure categories and retry intervals. They omit mail, credentials and account identifiers.
 
+## Security and backups
+
+Open the settings icon beside Lock or visit `/security` on your origin. Passkeys and authenticator codes are optional. Set up an authenticator, verify its first code, then keep the one-use recovery codes offline. Registration, removal and recovery changes require fresh verification. Review the session list and revoke devices individually. The activity history keeps 64 events. A disconnected browser may retain displayed mail until its next check. A compromised browser or a server administrator can still read an open mailbox.
+
+Extra sync encryption protects the contents of mailbox and preference requests within HTTPS. It uses a fresh P-256 exchange and separate directional AES-GCM keys. Sign-in, attachment data, other API calls and the application code still rely on TLS. A proxy able to replace the client or the key exchange remains trusted. Turn the feature off before locking and signing in again to return to ordinary sync.
+
+Enable the Google Drive API for your existing OAuth client project, then use **Connect Google Drive** in Security. It uses the same registered callback as Gmail sending, with a separate limited Drive grant. The first upload runs automatically and retries failures after an hour. Allow space for two extra database copies during each run. Verify the most recent backup timestamp. Keep a separate secure copy of the 32-byte mail key as 64 hex characters.
+
+Verify a downloaded backup before restoring it. Run these commands with the relay binary offline on a trusted machine. Use a new output path.
+
+```sh
+relay restore-backup -in snapshot.mcb1 -key-file mail.key -verify-only
+relay restore-backup -in snapshot.mcb1 -key-file mail.key -out recovered.sqlite
+```
+
+Start an isolated relay with the original key and recovered database. Confirm the account, drafts, and rules. A restored database also restores past sign-in factors and authorizations. Refresh recovery codes and check registered passkeys before reopening access. Review the Outbox and older grants before reconnecting Gmail. Keep the original database and sidecars until recovery is verified.
+
+### Optional password-wrapped storage
+
+On an HTTPS installation with an owner verifier, use Python with the cryptography package on a trusted offline machine. Supply provider keys through its protected environment. The supported names are OPENAI_API_KEY, TYPESAFE_API_KEY, LLM_API_KEY and GMAIL_CLIENT_SECRET. Run `python3 deploy/seal-vault.py --key mail.key --verifier owner.hash --out vault.json`. Keep an encrypted recovery copy of all three inputs outside the server. In a separate test installation, mount the vault as /run/owner/vault.json and set MAIL_VAULT_FILE to that path. Remove the plain key mount and MAIL_KEY_FILE, raw provider secrets and GMAIL_REFRESH_TOKEN from that installation. Keep client IDs, model names and GMAIL_SENDER as normal settings. Verify the first password login, MFA, provider access and a restore before migrating. The first password unlock after restart is required before passkeys, mail or backups work.
+
+For a forgotten password in sealed mode, create a fresh verifier in a clean installation with the recovery key and provider credentials. Rewrap the same key against that verifier, test the pair offline and deploy both together. Resetting only the verifier would lock out the database. Recovery codes replace only the second factor.
+
 ## Storage and recovery
 
 Go encrypts the mailbox, preferences, Gmail index and individual MIME records with AES-256-GCM before SQLite writes. SQLite structure, revision hashes, record sizes, opaque account identifiers, UIDs and timestamps remain visible. The local browser reads mail into memory using no-store requests. Old synced Cache Storage entries are retired after confirming the server copy. This does not erase historical backups, browser recovery files or operating system swap. Protect the host and browser profile. An authorized session on a running server can read mail.

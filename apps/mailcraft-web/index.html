@@ -4,6 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
   <title>Personal Mail</title>
+  <script src="/security/sync.js"></script>
+  <script defer src="/auth/passkeys/login.js"></script>
   <link data-trunk rel="icon" href="../../assets/app-icon/hicolor/64x64/apps/io.github.billsecond.mailcraft.png" />
   <!-- Fetched by the page only when the interface language is Georgian (src/web.rs `load_face`). -->
   <link data-trunk rel="copy-file" href="../../assets/fonts/NotoSansGeorgian-Regular.ttf" />
@@ -22,7 +24,12 @@
       <form id="mailcraft_unlock" hidden>
         <label for="mailcraft_secret">Owner password</label>
         <input type="password" id="mailcraft_secret" autocomplete="current-password" maxlength="1024" required>
+        <div id="mailcraft_second" hidden>
+          <label for="mailcraft_code">Authenticator or recovery code</label>
+          <input type="text" id="mailcraft_code" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" maxlength="64">
+        </div>
         <button type="submit">Unlock</button>
+        <button type="button" id="mailcraft_passkey">Use a passkey</button>
       </form>
     </div>
   </section>

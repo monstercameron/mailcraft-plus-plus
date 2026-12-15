@@ -449,11 +449,14 @@ fn list_header(app: &mut MailApp, ui: &mut Ui) {
     }
 
     // The arrangement and its menu.
-    let label = sort_label(sort);
+    // Keep the three mail filters legible in a compact reading pane. The sort
+    // menu still exposes its full label and direction.
+    let compact = rows_end - r.min.x < 370. && matches!(app.session.view.filter, Filter::All | Filter::Unread | Filter::Important);
+    let label = if compact { "" } else { sort_label(sort) };
     let label_w = ui.ctx().fonts_mut(|f| f.layout_no_wrap(label.to_string(), regular(SORT_TEXT), t.text).size().x);
     let label_end = rows_end - 46.0;
     let sr = Rect::from_min_max(pos2(label_end - label_w - 6.0, r.min.y + 22.0), pos2(rows_end - 25.0, r.min.y + 44.0));
-    let sresp = ui.interact(sr, ui.scope_id().with("list_sort"), Sense::click());
+    let sresp = ui.interact(sr, ui.scope_id().with("list_sort"), Sense::click()).on_hover_text(sort_label(sort));
     app.hit.add("listSort", 0, sr);
     if sresp.hovered() {
         ui.painter().rect_filled(sr, 4.0, t.hover);
@@ -477,21 +480,29 @@ fn list_header(app: &mut MailApp, ui: &mut Ui) {
         for f in Filter::ALL {
             crate::widgets::mi_check(ui, app, f.label(), f == filter, "view.filter", json!({"value": f}));
         }
+        #[cfg(target_arch = "wasm32")]
+        if ui.button("Learned importance rules...").clicked() {
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("importance-rules"), true));
+            ui.close();
+        }
     });
 
-    // The tabs. A filter that has none (Flagged, Has Attachments, To Me) shows as a third one
-    // while it is in use.
-    let width = |f: Filter| ui.ctx().fonts_mut(|fonts| fonts.layout_no_wrap(tl!(f.label()).to_string(), regular(SENDER_TEXT), t.text).size().x);
+    // The last tab shows Important or the additional filter currently in use.
+    let font = if compact { 12. } else { SENDER_TEXT };
+    let tab_gap = if compact { 10. } else { TAB_GAP };
+    let width = |f: Filter| ui.ctx().fonts_mut(|fonts| fonts.layout_no_wrap(tl!(f.label()).to_string(), regular(font), t.text).size().x);
     let mut tabs = vec![(Filter::All, 0u64, width(Filter::All)), (Filter::Unread, 1, width(Filter::Unread))];
-    if !matches!(filter, Filter::All | Filter::Unread) {
+    if matches!(filter, Filter::All | Filter::Unread | Filter::Important) {
+        tabs.push((Filter::Important, 3, width(Filter::Important)));
+    } else {
         tabs.push((filter, 2, width(filter)));
     }
     // A tab is its text with a little either side (the line under it is that wide), and the
     // next one starts 14 further on.
-    let mut x = r.min.x + TEXT_LEFT - 1.0;
+    let mut x = r.min.x + if compact && rows_end - r.min.x < 260. { 8. } else { TEXT_LEFT - 1.0 };
     // In a list too narrow for them all, the tab in use is the last to give: the others are
     // cut short, then left out (the arrangement's menu has every filter), then it is cut too.
-    let tabs_width = tabs.iter().map(|(.., w)| w + 3.0).sum::<f32>() + TAB_GAP * tabs.len().saturating_sub(1) as f32;
+    let tabs_width = tabs.iter().map(|(.., w)| w + 3.0).sum::<f32>() + tab_gap * tabs.len().saturating_sub(1) as f32;
     let room = sr.min.x - 8.0 - x;
     #[cfg(target_arch = "wasm32")]
     let switch_width = if room - tabs_width >= 110.0 + TAB_GAP {
@@ -502,7 +513,7 @@ fn list_header(app: &mut MailApp, ui: &mut Ui) {
         30.0
     };
     #[cfg(target_arch = "wasm32")]
-    let room = room - switch_width - TAB_GAP;
+    let room = room - switch_width - tab_gap;
     let mut over = tabs_width - room;
     for (.., w) in tabs.iter_mut().rev().filter(|(f, ..)| *f != filter) {
         let cut = over.clamp(0.0, (*w - TAB_MIN).max(0.0));
@@ -512,7 +523,7 @@ fn list_header(app: &mut MailApp, ui: &mut Ui) {
     while over > 0.0 {
         let Some(i) = tabs.iter().rposition(|(f, ..)| *f != filter) else { break };
         let (.., w) = tabs.remove(i);
-        over -= w + 3.0 + TAB_GAP;
+        over -= w + 3.0 + tab_gap;
     }
     for (f, n, w) in tabs {
         let on = f == filter;
@@ -524,7 +535,17 @@ fn list_header(app: &mut MailApp, ui: &mut Ui) {
         let tab = Rect::from_min_max(pos2(x, r.min.y + 18.0), pos2(x + w + 3.0, r.max.y));
         let resp = ui.interact(tab.expand2(vec2(5.0, 0.0)), ui.scope_id().with(("list_tab", n)), Sense::click());
         app.hit.add("listTab", n, tab);
-        paint_clipped(ui.painter(), pos2(x + 2.0, r.min.y + 31.5), w + 1.0, label, regular(SENDER_TEXT), if on { t.accent_text } else { t.text });
+        let resp = if f == Filter::Important {
+            if resp.secondary_clicked() {
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("importance-rules"), true));
+            }
+            #[cfg(target_arch = "wasm32")]
+            let resp = resp.on_hover_text("Show important mail. Right-click to manage learned rules.");
+            resp
+        } else {
+            resp
+        };
+        paint_clipped(ui.painter(), pos2(x + 2.0, r.min.y + 31.5), w + 1.0, label, regular(font), if on { t.accent_text } else { t.text });
         let under = Rect::from_min_max(pos2(tab.min.x, r.max.y - 1.0), tab.max);
         if on {
             ui.painter().rect_filled(under, 0.0, t.accent_text);
@@ -534,7 +555,7 @@ fn list_header(app: &mut MailApp, ui: &mut Ui) {
         if resp.clicked() && !on {
             let _ = app.run("view.filter", json!({"value": f}));
         }
-        x = tab.max.x + TAB_GAP;
+        x = tab.max.x + tab_gap;
     }
     #[cfg(target_arch = "wasm32")]
     preview_switch(app, ui, Rect::from_min_size(pos2(x, r.min.y + 20.0), vec2(switch_width, 24.0)), &t);
@@ -1338,6 +1359,28 @@ fn message_row_content(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, lo
     let quick_inset = if app.overlay_scroll_bars { OVERLAY_SCROLL_INSET } else { 0.0 };
     let flag_target = Rect::from_center_size(pos2(rect.max.x - quick_inset - QUICK_TARGET.x / 2.0, line1), QUICK_TARGET);
     let delete_rect = flag_target.translate(vec2(-(QUICK_TARGET.x + QUICK_GAP), 0.0));
+    let importance_id = row.members.iter().copied().find(|id| app.session.mailbox.learned_importance.important(*id)).unwrap_or(row.id);
+    let important = app.session.mailbox.learned_importance.important(importance_id);
+    let important_rect = delete_rect.translate(vec2(-(QUICK_TARGET.x + QUICK_GAP), 0.));
+    let importance = (over || important).then(|| {
+        let mark = app.session.mailbox.learned_importance.marks.get(&importance_id);
+        let action = if important { "Remove importance" } else { "Mark important" };
+        let tip = match mark {
+            Some(mark) if !mark.reason.is_empty() => format!(
+                "{action}\n{} · {}",
+                if mark.manual { "Your choice" } else { "Learned rule" },
+                mark.reason.chars().take(200).collect::<String>()
+            ),
+            _ => action.to_owned(),
+        };
+        let resp = ui
+            .interact(important_rect, ui.scope_id().with(("msg-important", key)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tip);
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, important, action));
+        app.hit.add("messageImportant", row.id, important_rect);
+        resp
+    });
     let flagged = m.flag == FlagStatus::Flagged;
     // A completed message keeps its check mark under the pointer, and a click clears it rather
     // than flagging it again (#2001).
@@ -1483,6 +1526,7 @@ fn message_row_content(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, lo
                 flag_target,
                 delete_rect,
                 quick: &quick,
+                important_rect: importance.as_ref().map(|_| important_rect),
                 preview_lines: lines,
                 said,
                 nothing_said,
@@ -1491,10 +1535,28 @@ fn message_row_content(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, lo
             },
         )
     };
+    if let Some(ref star) = importance {
+        let p = ui.painter();
+        if star.hovered() {
+            p.rect_filled(important_rect, 4., t.pressed);
+        }
+        icons::paint(p, Rect::from_center_size(important_rect.center(), vec2(16., 16.)), if important { "starOn" } else { "star" }, t.icon, t.accent);
+        if star.clicked() {
+            if app.run("mail.important", json!({"ids":[importance_id],"value":!important})).is_ok() {
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("learn-importance"), (importance_id, !important)));
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
+        if star.secondary_clicked() {
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("importance-rules"), true));
+            return;
+        }
+    }
     if let Some(hover) = hover {
         let arrow_hovered = arrow.as_ref().is_some_and(egui::Response::hovered);
         let quick_hovered = quick.as_ref().is_some_and(|(delete, flag)| delete.hovered() || flag.hovered());
-        let over_tool = read_hovered || arrow_hovered || quick_hovered || activity_hovered;
+        let over_tool = read_hovered || arrow_hovered || quick_hovered || activity_hovered || importance.as_ref().is_some_and(|r| r.hovered());
         let row_hovered = resp.hovered() && ui.ctx().pointer_hover_pos().is_some_and(|p| visible_rect.contains(p));
         hover.observe(app, ui, &m, row.copy, row_rect, visible_rect, row_hovered, over_tool);
     }
@@ -1567,6 +1629,7 @@ struct LineLook<'a> {
     flag_target: Rect,
     delete_rect: Rect,
     quick: &'a Option<(egui::Response, egui::Response)>,
+    important_rect: Option<Rect>,
     /// How many lines of preview, the preview's text (none for a message that has none yet), and
     /// whether it was empty (#1657).
     preview_lines: u8,
@@ -1588,6 +1651,7 @@ fn row_lines(app: &mut MailApp, ui: &mut Ui, m: Arc<Message>, row: &Row, rect: R
         flagged,
         flag_target,
         delete_rect,
+        important_rect,
         quick,
         preview_lines,
         said,
@@ -1621,6 +1685,7 @@ fn row_lines(app: &mut MailApp, ui: &mut Ui, m: Arc<Message>, row: &Row, rect: R
     // (the quick actions take that place while the pointer is over the row), the others before it.
     let flag_mark = Rect::from_center_size(flag_target.center(), vec2(12.0, 12.0));
     let sender_line_end = if m.flag == FlagStatus::None { time_end } else { time_end.min(flag_mark.min.x - 2.0) };
+    let sender_line_end = important_rect.as_ref().map_or(sender_line_end, |r| sender_line_end.min(r.min.x - QUICK_GAP));
     let mut x = sender_line_end;
     let date =
         crate::dates::list_label(mailcraft_engine::list::when(&m), app.session.now(), app.session.offset_at(m.date), app.session.prefs.twelve_hour);
@@ -1640,7 +1705,7 @@ fn row_lines(app: &mut MailApp, ui: &mut Ui, m: Arc<Message>, row: &Row, rect: R
             icons::paint(p, Rect::from_center_size(at.center(), vec2(16.0, 16.0)), icon, color, t.accent);
         }
         // The marks keep clear of delete, so a click meant for the row doesn't land on it.
-        x = delete_rect.min.x - QUICK_GAP;
+        x = x.min(delete_rect.min.x - QUICK_GAP);
     } else {
         match m.flag {
             FlagStatus::Flagged => icons::paint(p, flag_mark, "flag", t.icon, t.accent),
@@ -1990,6 +2055,8 @@ mod forward_attachment_tests;
 mod from_sender_menu_tests;
 #[cfg(test)]
 mod hidden_selection_tests;
+#[cfg(test)]
+mod learned_importance_tests;
 #[cfg(test)]
 mod list_height_tests;
 #[cfg(test)]

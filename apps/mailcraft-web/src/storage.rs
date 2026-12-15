@@ -9,6 +9,7 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{Cache, Headers, RequestInit, Response};
 type Result<T> = std::result::Result<T, &'static str>;
 const LOCAL: &str = "Previous browser cache needs attention";
+const BUSY: &str = "Server busy · retry save";
 const OFFLINE: &str = "Server unavailable · keep this tab open";
 pub(crate) const CONFLICT: &str = "Sync conflict · export this copy before switching devices";
 const EMPTY: &str = "\"empty\"";
@@ -154,6 +155,9 @@ async fn exchange(path: &str, patch: Option<(&str, &str, &str)>) -> Result<(Stri
     }
     init.set_headers(&h);
     let r: Response = JsFuture::from(window.fetch_with_str_and_init(path, &init)).await.map_err(|_| OFFLINE)?.dyn_into().map_err(|_| OFFLINE)?;
+    if patch.is_some() && matches!(r.status(), 429 | 503) {
+        return Err(BUSY);
+    }
     if r.headers().get("X-Mail-Storage").ok().flatten().as_deref() != Some("aes-gcm-v1") {
         return Err("Encrypted server unavailable · reopen Personal Mail");
     }
@@ -271,7 +275,25 @@ fn start(path: &'static str) {
         loop {
             let (rev, base, value, conflict) = key.with_borrow(|d| (d.rev.clone(), d.base.clone(), d.value.clone(), d.conflict));
             let Some(text) = value else { break };
-            let updated = if conflict { Err(CONFLICT) } else { exchange(path, Some((&rev, base.as_deref().unwrap_or(""), &text))).await };
+            // Retry explicit transient refusals only. Preserve If-Match and the exact snapshot
+            // across every attempt. An uncertain response or a concurrent edit stops the loop.
+            let patch = Some((rev.as_str(), base.as_deref().unwrap_or(""), text.as_ref()));
+            let mut updated = if conflict { Err(CONFLICT) } else { exchange(path, patch).await };
+            for delay in [500, 1500, 4500] {
+                if !matches!(updated, Err(BUSY)) {
+                    break;
+                }
+                let Some(window) = web_sys::window() else { break };
+                let timer = js_sys::Promise::new(&mut |resolve, reject| {
+                    if window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, delay).is_err() {
+                        let _ = reject.call0(&wasm_bindgen::JsValue::NULL);
+                    }
+                });
+                if JsFuture::from(timer).await.is_err() || crate::screen_lock::covered() {
+                    break;
+                }
+                updated = exchange(path, patch).await;
+            }
             let mut new_rev = None;
             let mut missed = false;
             let problem = match updated {

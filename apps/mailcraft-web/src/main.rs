@@ -16,20 +16,36 @@
 //! names JMAP accounts of its own).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod ai_privacy;
+#[cfg(any(target_arch = "wasm32", test))]
+mod author_end;
 mod changes;
 mod gmail_trash;
 #[cfg(test)]
 mod gmail_trash_tests;
 mod history_plan;
+#[cfg(any(target_arch = "wasm32", test))]
+mod importance_topics;
 mod jmap_rules;
 #[cfg(test)]
 mod jmap_rules_tests;
 mod keep;
 #[cfg(test)]
 mod keep_tests;
+#[cfg(any(target_arch = "wasm32", test))]
+mod learned_importance;
+#[cfg(test)]
+mod learned_importance_tests;
 mod page;
 #[cfg(test)]
 mod page_tests;
+mod redact_addresses;
+#[cfg(any(target_arch = "wasm32", test))]
+mod smart_context;
+#[cfg(target_arch = "wasm32")]
+mod smart_tools;
+#[cfg(target_arch = "wasm32")]
+mod smart_ui;
 mod translation;
 #[cfg(test)]
 mod translation_tests;

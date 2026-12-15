@@ -214,7 +214,7 @@ pub(crate) fn usable(app: &MailApp, ctx: &egui::Context, item: &Item) -> bool {
     match item.key {
         "web.assistant" => return assistant_message(app).is_some(),
         "web.gmailTrash" => return !app.offline() && gmail_trash_message(app).is_some(),
-        "web.neuralMailFilter" => return true,
+        "web.neuralMailFilter" | "web.smartTools" => return true,
         "web.syncInbox" => return !app.syncing() && !app.offline() && app.enabled("ui.sync"),
         _ => {}
     }
@@ -666,6 +666,7 @@ fn personal_mail(app: &MailApp) -> Group {
     if gmail.is_some() {
         items.push(Item::small("filter", "Neural Mail Filter", "Manage automatic filing and spam detection", "web.neuralMailFilter", no()).at(6, 1));
     }
+    items.push(Item::small("search", "Smart tools", "Ask about mail, review a thread or check a draft", "web.smartTools", no()).at(6, 1));
     g("Personal Mail", items)
 }
 
@@ -2510,6 +2511,11 @@ fn run_ribbon_command(app: &mut MailApp, ui: &Ui, command: &'static str, params:
                 ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("gmail-trash-request"), id));
                 ui.ctx().request_repaint();
             }
+            return;
+        }
+        "web.smartTools" => {
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("smart-tools"), (0_usize, 0_u64)));
+            ui.ctx().request_repaint();
             return;
         }
         "web.neuralMailFilter" => {

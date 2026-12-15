@@ -575,6 +575,12 @@ fn rewrite_menu(ui: &mut Ui, c: &mailcraft_engine::Compose) -> bool {
         });
         keyboard |= menu.response.has_focus();
     });
+    let check = crate::text_menu::menu_item(ui, true, "Review draft with AI", "");
+    keyboard |= check.has_focus();
+    if check.clicked() {
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("smart-tools"), (15_usize, c.id)));
+        ui.close();
+    }
     ui.separator();
     keyboard
 }

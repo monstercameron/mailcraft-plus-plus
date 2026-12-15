@@ -51,7 +51,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("view.reverseSort", "Reverse Sort", "View › Arrangement", reverse_sort).reads(),
         CommandSpec::new("view.filter", "Filter Email", "Home › Find", filter)
             .reads()
-            .params(r#"{"value": "all"|"unread"|"flagged"|"attachments"|"toMe"}"#),
+            .params(r#"{"value": "all"|"unread"|"important"|"flagged"|"attachments"|"toMe"}"#),
         CommandSpec::new("view.search", "Search", "Search", search)
             .reads()
             .key("Mod+E / F3")
@@ -224,7 +224,8 @@ fn reverse_sort(s: &mut Session, _: &Value) -> CmdResult {
 }
 
 fn filter(s: &mut Session, v: &Value) -> CmdResult {
-    s.view.filter = parse_enum::<Filter>(p::req_str(v, "value")?).ok_or_else(|| bad("`value` is all, unread, flagged, attachments or toMe"))?;
+    s.view.filter =
+        parse_enum::<Filter>(p::req_str(v, "value")?).ok_or_else(|| bad("`value` is all, unread, important, flagged, attachments or toMe"))?;
     Ok(json!({"value": s.view.filter, "shown": crate::list::listed(&s.rows())}))
 }
 

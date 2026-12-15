@@ -205,7 +205,7 @@ func translateCacheKey(model string, messages []mailPrompt) string {
 // Reject a partial rewrite and strip provider metadata.
 func writeMailAnswer(w http.ResponseWriter, r io.Reader) {
 	text, ok := parseResponsesAnswer(r)
-	if !ok {
+	if !ok || !safeModelText(text) {
 		w.WriteHeader(502)
 		return
 	}

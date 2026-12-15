@@ -18,7 +18,6 @@ import (
 	"net/http"
 	"net/mail"
 	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -46,6 +45,7 @@ CREATE TABLE IF NOT EXISTS gmail_oauth_tokens(
 )
 
 type gmailConsentPending struct {
+	drive         bool
 	bindingDigest [32]byte
 	codeVerifier  string
 	ownerLifetime context.Context
@@ -192,21 +192,21 @@ func (s *relay) consentEndpoints() (authURL, tokenURL, userinfoURL string) {
 }
 
 func (s *relay) gmailConsentEnvConfig() (gmailConsentConfig, bool) {
-	if s == nil || s.verifier == nil || s.store == nil || s.store.db == nil || s.store.box == nil {
+	if s == nil || s.verifier == nil || s.readyStore() == nil || s.store.db == nil || s.store.box == nil {
 		return gmailConsentConfig{}, false
 	}
 	if _, ok := isHTTPSOrigin(s.origin); !ok {
 		return gmailConsentConfig{}, false
 	}
-	clientID, ok := parseOAuthEnv(os.Getenv("GMAIL_CLIENT_ID"))
+	clientID, ok := parseOAuthEnv(s.configEnv("GMAIL_CLIENT_ID"))
 	if !ok {
 		return gmailConsentConfig{}, false
 	}
-	clientSecret, ok := parseOAuthEnv(os.Getenv("GMAIL_CLIENT_SECRET"))
+	clientSecret, ok := parseOAuthEnv(s.configEnv("GMAIL_CLIENT_SECRET"))
 	if !ok {
 		return gmailConsentConfig{}, false
 	}
-	sender, ok := parseSenderEmail(os.Getenv("GMAIL_SENDER"))
+	sender, ok := parseSenderEmail(s.configEnv("GMAIL_SENDER"))
 	if !ok {
 		return gmailConsentConfig{}, false
 	}
@@ -361,6 +361,12 @@ func (s *relay) gmailConsent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch r.URL.Path {
+	case "/drive/connect":
+		if r.Method != "POST" {
+			w.WriteHeader(405)
+			return
+		}
+		s.handleGmailConnect(w, r)
 	case "/gmail/connect":
 		s.handleGmailConnect(w, r)
 	case "/gmail/callback":
@@ -461,7 +467,13 @@ func (s *relay) handleGmailConnect(w http.ResponseWriter, r *http.Request) {
 
 	now := s.consentNow()
 	stateKey := sha256.Sum256([]byte(state))
+	scope := gmailOAuthScope
+	drive := r.URL.Path == "/drive/connect"
+	if drive {
+		scope = "openid email " + driveBackupScope
+	}
 	entry := &gmailConsentPending{
+		drive:         drive,
 		bindingDigest: sha256.Sum256([]byte(binding)),
 		codeVerifier:  verifier,
 		ownerLifetime: lifetime,
@@ -498,7 +510,7 @@ func (s *relay) handleGmailConnect(w http.ResponseWriter, r *http.Request) {
 		"client_id":             {cfg.clientID},
 		"redirect_uri":          {cfg.redirectURI},
 		"response_type":         {"code"},
-		"scope":                 {gmailOAuthScope},
+		"scope":                 {scope},
 		"access_type":           {"offline"},
 		"prompt":                {"consent"},
 		"code_challenge":        {pkceS256Challenge(verifier)},
@@ -590,7 +602,7 @@ func (s *relay) handleGmailCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(query["error"]) == 1 {
-		gmailConsentStatusPage(w, http.StatusBadRequest, "Authorization cancelled", "Google did not grant Gmail send access.")
+		gmailConsentStatusPage(w, http.StatusBadRequest, "Authorization cancelled", "Google did not grant access.")
 		return
 	}
 	if len(query["code"]) != 1 {
@@ -608,7 +620,7 @@ func (s *relay) handleGmailCallback(w http.ResponseWriter, r *http.Request) {
 	stopOwner := context.AfterFunc(pending.ownerLifetime, cancel)
 	defer stopOwner()
 
-	tok, status, msg := s.exchangeGoogleCode(ctx, cfg, code, pending.codeVerifier, pending.redirectURI)
+	tok, status, msg := s.exchangeGoogleCode(ctx, cfg, code, pending.codeVerifier, pending.redirectURI, pending.drive)
 	if status != 0 {
 		gmailConsentStatusPage(w, status, "Authorization failed", msg)
 		return
@@ -625,6 +637,15 @@ func (s *relay) handleGmailCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if pending.drive {
+		if err := s.connectBackup(ctx, cfg, tok.RefreshToken); err != nil {
+			gmailConsentStatusPage(w, 503, "Authorization failed", "Could not save Drive settings.")
+			return
+		}
+		s.recordSecurity("backup_connected", r)
+		gmailConsentStatusPage(w, 200, "Google Drive connected", "Encrypted daily backups are enabled. Check Security for the first upload.")
+		return
+	}
 	if err := s.store.putGmailRefreshToken(ctx, cfg, tok.RefreshToken); err != nil {
 		gmailConsentStatusPage(w, http.StatusServiceUnavailable, "Authorization failed", "Could not save Gmail authorization.")
 		return
@@ -638,6 +659,9 @@ func (s *relay) handleGmailCallback(w http.ResponseWriter, r *http.Request) {
 }
 
 func validGrantedGmailScope(scope string) bool {
+	return validGoogleScope(scope, gmailSendScope)
+}
+func validGoogleScope(scope, required string) bool {
 	fields := strings.Fields(scope)
 	if len(fields) == 0 {
 		return false
@@ -645,7 +669,7 @@ func validGrantedGmailScope(scope string) bool {
 	hasSend := false
 	for _, sc := range fields {
 		switch sc {
-		case gmailSendScope:
+		case required:
 			hasSend = true
 		case "openid", "email", gmailUserinfoEmailScope:
 		default:
@@ -655,7 +679,7 @@ func validGrantedGmailScope(scope string) bool {
 	return hasSend
 }
 
-func (s *relay) exchangeGoogleCode(ctx context.Context, cfg gmailConsentConfig, code, codeVerifier, redirectURI string) (googleTokenResponse, int, string) {
+func (s *relay) exchangeGoogleCode(ctx context.Context, cfg gmailConsentConfig, code, codeVerifier, redirectURI string, drive ...bool) (googleTokenResponse, int, string) {
 	_, tokenURL, _ := s.consentEndpoints()
 	if !validFixedHTTPSURL(tokenURL) {
 		return googleTokenResponse{}, http.StatusServiceUnavailable, "Gmail authorization is not configured on this server."
@@ -703,7 +727,11 @@ func (s *relay) exchangeGoogleCode(ctx context.Context, cfg gmailConsentConfig, 
 	if tok.RefreshToken == "" || len(tok.RefreshToken) > 4096 || strings.ContainsAny(tok.RefreshToken, "\x00\r\n") {
 		return googleTokenResponse{}, http.StatusBadGateway, "Google did not return an offline refresh token."
 	}
-	if !validGrantedGmailScope(tok.Scope) {
+	required := gmailSendScope
+	if len(drive) > 0 && drive[0] {
+		required = driveBackupScope
+	}
+	if !validGoogleScope(tok.Scope, required) {
 		return googleTokenResponse{}, http.StatusForbidden, "Granted Google scopes do not match Gmail send-only authorization."
 	}
 	return tok, 0, ""

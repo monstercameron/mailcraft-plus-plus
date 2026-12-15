@@ -264,12 +264,18 @@ impl Mailbox {
         // The private browser host files locally. A pending same-account move still
         // identifies the immutable copy in Go by the original Inbox UID.
         #[cfg(target_arch = "wasm32")]
-        if m.uid == 0 && !m.draft && self.account(m.account).is_some_and(|a| {
-            a.kind == AccountKind::Imap && a.incoming.as_ref().is_some_and(|s| s.host.eq_ignore_ascii_case("imap.gmail.com"))
-        }) {
+        if m.uid == 0
+            && !m.draft
+            && self
+                .account(m.account)
+                .is_some_and(|a| a.kind == AccountKind::Imap && a.incoming.as_ref().is_some_and(|s| s.host.eq_ignore_ascii_case("imap.gmail.com")))
+        {
             let original = self.pending.iter().find_map(|op| match op {
                 crate::Pending::Move { account, message, from, uid, to, .. }
-                    if *account == m.account && *message == m.id && *to == m.folder && *uid > 0 && from.eq_ignore_ascii_case("INBOX") => Some(*uid),
+                    if *account == m.account && *message == m.id && *to == m.folder && *uid > 0 && from.eq_ignore_ascii_case("INBOX") =>
+                {
+                    Some(*uid)
+                }
                 _ => None,
             })?;
             let inbox = self.folder(self.folder_of_kind(m.account, FolderKind::Inbox)?)?;

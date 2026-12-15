@@ -2,6 +2,7 @@
 package main
 
 import (
+	"compress/gzip"
 	"context"
 	"crypto/cipher"
 	"crypto/sha256"
@@ -132,7 +133,21 @@ func (s *storage) serve(w http.ResponseWriter, r *http.Request, key string) {
 			bad(400)
 			return
 		}
-		change, err = io.ReadAll(http.MaxBytesReader(w, r.Body, maxBytes))
+		var reader io.Reader = http.MaxBytesReader(w, r.Body, maxBytes)
+		if packed := r.Header.Get("X-Mail-Packed"); packed != "" {
+			if packed != "gzip" || key != "mailbox" {
+				bad(415)
+				return
+			}
+			zipped, e := gzip.NewReader(reader)
+			if e != nil {
+				bad(400)
+				return
+			}
+			defer zipped.Close()
+			reader = io.LimitReader(zipped, maxBytes+1)
+		}
+		change, err = io.ReadAll(reader)
 		if err != nil {
 			bad(413)
 			return

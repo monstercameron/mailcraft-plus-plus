@@ -1555,6 +1555,9 @@ pub struct Mailbox {
     /// Private classifier guidance for individual local category rules.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub neural_guidance: Vec<CategoryGuidance>,
+    /// Local priority marks and the owner's reusable examples, including negative feedback.
+    #[serde(default, skip_serializing_if = "crate::learned_importance::LearnedImportance::is_empty")]
+    pub learned_importance: crate::learned_importance::LearnedImportance,
     /// Local Inbox reminders, including dismissed days until they expire.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::load_limit::capped_vec")]
     pub mail_date_reminders: Vec<crate::MailDateReminder>,
@@ -1839,6 +1842,7 @@ impl Default for Mailbox {
             #[cfg(target_arch = "wasm32")]
             rescan_receipt: serde_json::Value::Null,
             neural_guidance: Vec::new(),
+            learned_importance: Default::default(),
             mail_date_reminders: Vec::new(),
             identity_reviews: Vec::new(),
             version: 1,

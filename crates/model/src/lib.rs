@@ -35,6 +35,7 @@ pub mod gmail;
 pub mod headers;
 mod jmap_server;
 mod junk;
+pub mod learned_importance;
 pub mod load_limit;
 /// Private, local notes. These are never serialized into sent messages.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

@@ -128,7 +128,7 @@ pub fn settings(ui: &mut egui::Ui, enabled: &mut bool, second_pass: &mut bool) {
     ui.add_enabled_ui(*enabled, |ui| {
         ui.indent("luna-review", |ui| {
             ui.checkbox(second_pass, "Ask Luna to review borderline junk (80% to below 98%)")
-                .on_hover_text("Sends the same sender, subject and excerpt to GPT-6 Luna through Go. May use API credits.");
+                .on_hover_text("Sends the same sender domain, role, subject and masked excerpt to GPT-6 Luna through Go. May use API credits.");
             if *enabled && *second_pass {
                 ui.weak("Only confirmed junk moves to Junk E-mail. An uncertain or failed review leaves the message in Inbox.");
             }

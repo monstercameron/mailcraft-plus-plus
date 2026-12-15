@@ -67,6 +67,9 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"category": string, "value"?: bool (default: toggle), "ids"?: [number]}"#)
             .selection(needs_message),
         CommandSpec::new("mail.clearCategories", "Clear All Categories", "Home › Tags", clear_categories).params(IDS).selection(needs_message),
+        CommandSpec::new("mail.important", "Mark Important", "Home > Tags", important)
+            .params(r#"{"value"?: bool (default: toggle), "ids"?: [number]} - personal importance in the local mailbox"#)
+            .selection(needs_message),
         CommandSpec::new("mail.pin", "Pin", "Home › Tags", pin)
             .params(r#"{"value"?: bool (default: toggle), "ids"?: [number]}"#)
             .selection(needs_message),
@@ -1107,6 +1110,25 @@ fn categorize(s: &mut Session, v: &Value) -> CmdResult {
 
 fn clear_categories(s: &mut Session, v: &Value) -> CmdResult {
     each(s, v, |m| m.categories.clear())
+}
+
+fn important(s: &mut Session, v: &Value) -> CmdResult {
+    let ids = targets(s, v)?;
+    let on = p::bool(v, "value").unwrap_or_else(|| !ids.iter().all(|id| s.mailbox.learned_importance.important(*id)));
+    let state = &s.mailbox.learned_importance;
+    let new = ids.iter().filter(|id| !state.marks.contains_key(id)).count();
+    if state.marks.len().saturating_add(new) > mailcraft_model::learned_importance::MAX_MARKS {
+        return Err(fail("Personal importance limit reached"));
+    }
+    for id in &ids {
+        if s.mailbox.learned_importance.important(*id) != on || !s.mailbox.learned_importance.marks.get(id).is_some_and(|m| m.manual) {
+            s.mailbox.learned_importance.manual(*id, on);
+        }
+    }
+    if !on && s.view.filter == crate::Filter::Important {
+        s.sel.messages.retain(|id| !ids.contains(id));
+    }
+    Ok(json!({"important":on,"count":ids.len()}))
 }
 
 fn pin(s: &mut Session, v: &Value) -> CmdResult {

@@ -1,8 +1,7 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Only the reviewed text goes to the same-origin Go relay. Results remain a preview.
-#[path = "redact_addresses.rs"]
-mod redact_addresses;
+use crate::redact_addresses;
 use mailcraft_ui_egui::{MailApp, widgets};
 use serde_json::{Value, json};
 use std::sync::{
@@ -53,6 +52,7 @@ impl Task {
 
 #[derive(Default)]
 pub struct Assistant {
+    smart: crate::smart_ui::SmartWindow,
     mirror: crate::mirror::Monitor,
     filter: crate::neural_ui::Filter,
     source: Option<(u64, u64, u64)>,
@@ -75,6 +75,7 @@ impl Assistant {
     }
     pub fn activity(&self, rows: &mut mailcraft_ui_egui::message_activity::MessageActivity) {
         self.filter.activity(rows);
+        self.smart.activity(rows);
         if self.pending.is_some()
             && let Some((_, _, id)) = self.source
         {
@@ -155,6 +156,7 @@ impl Assistant {
     }
     pub fn ui(&mut self, app: &mut MailApp, ui: &mut egui::Ui, demo: bool) {
         let ctx = ui.ctx().clone();
+        self.smart.ui(app, &ctx);
         let selected = app.session.reading().filter(|_| app.session.sel.messages.len() == 1);
         let current = selected
             .and_then(|id| app.session.mailbox.message(id))
@@ -273,6 +275,10 @@ impl Assistant {
         let mut changed = false;
         ui.add_enabled_ui(idle, |ui| {
             ui.horizontal_wrapped(|ui| {
+                if ui.button("Smart tools").clicked() {
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("smart-tools"), (5_usize, 0_u64)));
+                    self.reset();
+                }
                 for mode in [Task::Summary, Task::Rewrite, Task::Reply] {
                     changed |= ui.selectable_value(&mut self.task, mode, mode.action()).changed();
                 }
@@ -479,7 +485,7 @@ fn parse_answer(data: &[u8]) -> Result<String> {
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 128 << 10)
+        .filter(|s| !s.is_empty() && s.len() <= 128 << 10 && crate::ai_privacy::safe_response(s))
         .ok_or(INVALID)?;
     Ok(result.to_owned())
 }

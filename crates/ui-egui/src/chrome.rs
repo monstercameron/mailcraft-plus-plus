@@ -389,15 +389,19 @@ pub fn title_bar(app: &mut MailApp, ui: &mut Ui) {
                 qat_button(ui, app, "redo", redo.trim(), "edit.redo");
                 #[cfg(target_arch = "wasm32")]
                 {
-                    let (rect, lock) = ui.allocate_exact_size(vec2(QAT_BUTTON, QAT_BUTTON.min(ui.available_height())), Sense::click());
-                    if lock.hovered() {
-                        ui.painter().rect_filled(rect, 4.0, if lock.is_pointer_button_down_on() { t.pressed } else { t.hover });
-                    }
-                    icons::paint(ui.painter(), Rect::from_center_size(rect.center(), vec2(16., 16.)), "lock", t.icon, t.accent);
-                    lock.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Lock Personal Mail"));
-                    if lock.on_hover_text("Lock Personal Mail").clicked() {
-                        crate::mail_view::summary_hover::reset(ui.ctx());
-                        ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("personal-lock"), true));
+                    for (icon, title, action) in
+                        [("settings", "Security, devices and backups", "personal-security"), ("lock", "Lock Personal Mail", "personal-lock")]
+                    {
+                        let (rect, lock) = ui.allocate_exact_size(vec2(QAT_BUTTON, QAT_BUTTON.min(ui.available_height())), Sense::click());
+                        if lock.hovered() {
+                            ui.painter().rect_filled(rect, 4.0, if lock.is_pointer_button_down_on() { t.pressed } else { t.hover });
+                        }
+                        icons::paint(ui.painter(), Rect::from_center_size(rect.center(), vec2(16., 16.)), icon, t.icon, t.accent);
+                        lock.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
+                        if lock.on_hover_text(title).clicked() {
+                            crate::mail_view::summary_hover::reset(ui.ctx());
+                            ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique(action), true));
+                        }
                     }
                 }
                 qat_end = ui.min_rect().max.x;

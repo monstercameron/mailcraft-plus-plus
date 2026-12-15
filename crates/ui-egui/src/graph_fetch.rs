@@ -276,7 +276,9 @@ impl MailApp {
             }
             Way::Imap(secret) => {
                 // The Go worker owns background downloads. Ask for whole messages only on demand.
-                if cfg!(target_arch = "wasm32") && messages.is_empty() { return None; }
+                if cfg!(target_arch = "wasm32") && messages.is_empty() {
+                    return None;
+                }
                 let fetch = self.services.imap_fetch.as_ref()?;
                 let request = asked(messages, |m| imap_fetch::imap_fetch_request(&self.session, account, m, most).ok(), |r| &mut r.ids)?;
                 Some(fetch(ImapFetchJob { request, language: self.session.interface_language, secret, cancel }))

@@ -176,18 +176,20 @@ pub enum Filter {
     #[default]
     All,
     Unread,
+    Important,
     Flagged,
     Attachments,
     ToMe,
 }
 
 impl Filter {
-    pub const ALL: [Filter; 5] = [Filter::All, Filter::Unread, Filter::Flagged, Filter::Attachments, Filter::ToMe];
+    pub const ALL: [Filter; 6] = [Filter::All, Filter::Unread, Filter::Important, Filter::Flagged, Filter::Attachments, Filter::ToMe];
 
     pub fn label(self) -> &'static str {
         match self {
             Filter::All => "All",
             Filter::Unread => "Unread",
+            Filter::Important => "Important",
             Filter::Flagged => "Flagged",
             Filter::Attachments => "Has Attachments",
             Filter::ToMe => "To Me",
@@ -3716,7 +3718,11 @@ impl Session {
 
     #[cfg(target_arch = "wasm32")]
     fn mirror_backed(&self, m: &Message) -> bool {
-        !m.draft && !m.unfetched && m.original.is_none() && m.uid != 0 && m.server_draft.is_none()
+        !m.draft
+            && !m.unfetched
+            && m.original.is_none()
+            && m.uid != 0
+            && m.server_draft.is_none()
             && self.mailbox.account(m.account).is_some_and(|a| a.incoming.as_ref().is_some_and(|s| s.host.eq_ignore_ascii_case("imap.gmail.com")))
             && self.mailbox.folder(m.folder).is_some_and(|f| f.kind == mailcraft_model::FolderKind::Inbox && f.uid_validity > 0)
     }
