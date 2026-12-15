@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Validate the relay projection and parse MIME before crossing into Compose.
+mod display;
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use mailcraft_model::quick_codes::{Kind, scan};
 use serde::Deserialize;
@@ -39,6 +41,10 @@ fn visible(s: &str, limit: usize) -> String {
         .collect()
 }
 pub fn decode(bytes: &[u8]) -> Option<Vec<String>> {
+    decode_page(bytes, true)
+}
+
+pub fn decode_page(bytes: &[u8], detail: bool) -> Option<Vec<String>> {
     if bytes.len() > 13 * 1024 * 1024 {
         return None;
     }
@@ -49,16 +55,23 @@ pub fn decode(bytes: &[u8]) -> Option<Vec<String>> {
     }
     let mut out = vec![page.snapshot, page.next.to_string(), page.folders.len().to_string()];
     out.extend(page.folders.into_iter().map(|f| visible(&f, 128)));
+    let render = detail && page.rows.len() == 1;
     for r in page.rows {
         if !valid(&r.id) || r.date < 0 || r.date > 253402300799 || r.categories.len() > 256 {
             return None;
         }
+        let mut rich = None;
         let body = if let Some(encoded) = r.raw {
             let data = STANDARD.decode(encoded).ok()?;
             if data.len() > 8 * 1024 * 1024 {
                 return None;
             }
-            mailcraft_mime_model::parse(&data).shown_text().into_owned()
+            let message = mailcraft_mime_model::parse(&data);
+            let body = message.shown_text().into_owned();
+            if render {
+                rich = display::native(&message);
+            }
+            body
         } else {
             r.plain_display.unwrap_or_default()
         };
@@ -87,6 +100,7 @@ pub fn decode(bytes: &[u8]) -> Option<Vec<String>> {
             code,
             r.excluded.to_string(),
             r.categories.iter().take(24).map(|s| visible(s, 64).replace('\n', " ")).collect::<Vec<_>>().join("\n"),
+            rich.unwrap_or_default(),
         ]);
     }
     Some(out)
@@ -99,9 +113,9 @@ mod bridge {
         objects::{JByteArray, JObject, JObjectArray},
     };
     #[jni_mangle("work.mailcraft.personal.Codec")]
-    pub fn unpack<'a>(mut env: EnvUnowned<'a>, _obj: JObject<'a>, input: JByteArray<'a>) -> JObjectArray<'a> {
+    pub fn unpack<'a>(mut env: EnvUnowned<'a>, _obj: JObject<'a>, input: JByteArray<'a>, detail: i32) -> JObjectArray<'a> {
         env.with_env(|e| -> jni::errors::Result<_> {
-            let fields = super::decode(&e.convert_byte_array(input)?).unwrap_or_default();
+            let fields = super::decode_page(&e.convert_byte_array(input)?, detail == 1).unwrap_or_default();
             let out = e.new_object_array(fields.len() as i32, jni::jni_str!("java/lang/String"), JObject::null())?;
             for (i, v) in fields.iter().enumerate() {
                 let s = e.new_string(v)?;

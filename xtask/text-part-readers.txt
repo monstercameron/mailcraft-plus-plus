@@ -43,6 +43,7 @@ crates/engine/src/cmd/compose.rs 14  # quote as text when the pane showed the te
 crates/engine/src/cmd/item_from_message.rs 1  # the text part when as_shown says the pane showed it
 crates/engine/src/list.rs 2  # preview: no HTML, or the text part that shows_html chose
 crates/ui-egui/src/reading.rs 3  # the MARK check when the text part is shown; a layout key (length)
+apps/mailcraft-personal/src/display.rs 1  # Android pane supplies the text part to shows_html to select the visible MIME alternative. Codes and fallback text use shown_text.
 crates/ui-egui/src/reading/view.rs 2  # the pane: shows_html's input, and the text part it chose
 crates/mobile/src/message.rs 2  # the phone's pane, as the desktop's
 crates/engine/src/print.rs 2  # printing: shows_html's input, and the text part it chose, as the pane

@@ -52,6 +52,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -2017,19 +2018,7 @@ private fun DetailContent(
             )
         }
 
-        SelectionContainer {
-            Text(
-                text = detail.body.ifBlank { detail.preview.ifBlank { "(No message content)" } },
-                style = MaterialTheme.typography.bodyMedium.copy(
-                    fontSize = 14.5.sp,
-                    lineHeight = 23.sp,
-                ),
-                color = palette.inkPrimary,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 16.dp),
-            )
-        }
+        key(detail.id, detail.rich) { MessageBody(detail) }
     }
 }
 

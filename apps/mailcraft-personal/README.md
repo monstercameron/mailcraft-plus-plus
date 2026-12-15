@@ -10,6 +10,14 @@ Sign in with your owner password and, if enrolled, an authenticator or recovery 
 * Refresh reads the latest committed Gmail snapshot. Pages contain up to 30 messages. The phone keeps at most 120 loaded rows. Reopen the view to return to the beginning. A changed snapshot invalidates older pages. Oversized mail may have only a preview.
 * The preview requires one synced Gmail account. It has no sending, deleting, mailbox editing, offline database or AI requests.
 
+## HTML and images
+
+The Android reader uses MailCraft’s Rust MIME and HTML readers to turn the visible message into native text, headings, emphasis, lists and quotes. It stacks table cells for narrow screens. Scripts, forms, sender fonts, remote backgrounds and embedded web pages cannot run. Unsupported or oversized formatting falls back to readable text. Tap an HTTPS link to inspect the destination before opening it outside MailCraft.
+
+Images start hidden, including pictures embedded in the message. **Show once** lasts only for this view. **Image settings** lets you always show or keep blocking images for this email, or return to **Ask every time**. The choice stays on this device, keyed to the message and image sources. It never grants permission to the entire sender. Opening another message requires its own choice.
+
+An approved remote image is fetched directly by the phone. The host may learn your IP address and when you opened the message. The reader uses a separate cookie-free HTTPS client, filters network destinations and rejects redirects. It skips tiny declared tracking pixels, but larger images can still track opens. Only bounded PNG, JPEG, GIF and WebP pictures are eligible. Some inline pictures, large downloads and complex layouts may be omitted.
+
 ## App lock
 
 **Lock on exit** starts off. After a successful sign-in, anyone who can open the unlocked phone can read the mailbox. Select **Lock off** in the toolbar or **Folders → App lock** to change this. With the switch on, leaving the app hides the mail. **Lock now** also becomes available. Android chooses an enrolled strong fingerprint or face sensor. A phone without a supported biometric uses the owner password and any required second factor. The app never receives a fingerprint or face image.

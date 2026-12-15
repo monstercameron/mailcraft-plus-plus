@@ -17,14 +17,14 @@ data class ReaderState(
 class MailRow(
     val id:String, val sender:String, val email:String, val subject:String, val preview:String,
     val body:String, val summary:String, val folder:String, val date:Long, val important:Boolean,
-    val read:Boolean, val due:String, val code:String, val excluded:Boolean, val categories:List<String>
+    val read:Boolean, val due:String, val code:String, val excluded:Boolean, val categories:List<String>, val rich:String=""
 )
 class Page(val snapshot:String,val next:Int,val folders:List<String>,val rows:List<MailRow>)
 class RelayError(val status:Int): IOException()
 
 internal object Codec {
     init { System.loadLibrary("personal_reader") }
-    external fun unpack(bytes:ByteArray):Array<String>
+    external fun unpack(bytes:ByteArray,detail:Int):Array<String>
 }
 
 internal object Relay {
@@ -101,7 +101,7 @@ internal object Relay {
                 }
             }
             // The JNI decoder validates the wire format and runs MailCraft MIME.
-            val fields=Codec.unpack(data.toByteArray()).iterator()
+            val fields=Codec.unpack(data.toByteArray(),if(view=="detail")1 else 0).iterator()
             if(!fields.hasNext()) throw RelayError(502)
             val revision=fields.next()
             val next=fields.next().toInt()
@@ -111,7 +111,7 @@ internal object Relay {
                 val row=MailRow(fields.next(),fields.next(),fields.next(),fields.next(),fields.next(),
                     fields.next(),fields.next(),fields.next(),fields.next().toLong(),fields.next().toBoolean(),
                     fields.next().toBoolean(),fields.next(),fields.next(),fields.next().toBoolean(),
-                    fields.next().split('\n').filter(String::isNotBlank))
+                    fields.next().split('\n').filter(String::isNotBlank),fields.next())
                 rows.add(row)
             }
             Page(revision,next,folders,rows)
