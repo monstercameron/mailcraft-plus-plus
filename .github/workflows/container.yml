@@ -73,10 +73,25 @@ jobs:
             -v "$key:/mail.key:ro" -e MAIL_KEY_FILE=/mail.key \
             -e MAIL_ORIGIN=https://mail.example.org -e RELAY_PASSWORD -e MAIL_RECEIVE_ONLY=1 "$IMAGE"
           check() {
-            curl -sS --retry 8 --retry-connrefused --retry-delay 1 -o /dev/null -w '%{http_code}' \
+            curl -sS --max-time 5 -o /dev/null -w '%{http_code}' \
               -H 'Host: mail.example.org' "http://127.0.0.1:8772$1"
           }
-          [[ $(check /health) == 204 ]]
+          # Docker can accept the connection before the relay finishes initializing
+          # its password verifier and encrypted store. Retry transport errors only.
+          ready=false
+          for attempt in {1..20}; do
+            if code=$(check /health); then
+              [[ "$code" == 204 ]] || { echo "Unexpected health status $code"; exit 1; }
+              ready=true
+              break
+            fi
+            [[ $(docker inspect -f '{{.State.Running}}' test-mail) == true ]] || break
+            sleep 1
+          done
+          if [[ "$ready" != true ]]; then
+            docker logs test-mail
+            exit 1
+          fi
           [[ $(check /) == 401 ]]
           [[ $(check /store/mailbox) == 403 ]]
           [[ $(check /tunnel/events) == 403 ]]
