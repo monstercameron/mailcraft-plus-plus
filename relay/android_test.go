@@ -33,7 +33,14 @@ func TestAndroidDownload(t *testing.T) {
 	}{
 		{"GET", androidPath, "same-origin", 200},
 		{"HEAD", androidPath, "", 200},
-		{"GET", androidPath, "cross-site", 403},
+		{"GET", androidPath, "cross-site", 200},
+		{"HEAD", androidPath, "cross-site", 200},
+		{"GET", androidPath, "same-site", 200},
+		{"POST", androidPath, "cross-site", 405},
+		{"GET", androidPath + "?v=1", "cross-site", 404},
+		{"GET", "/android/other.apk", "cross-site", 403},
+		{"GET", "/store/mailbox", "cross-site", 403},
+		{"GET", "/", "cross-site", 403},
 		{"POST", androidPath, "same-origin", 405},
 		{"GET", androidPath + "?v=1", "", 404},
 		{"GET", "/android/%4dailCraft.apk", "", 404},
@@ -53,6 +60,13 @@ func TestAndroidDownload(t *testing.T) {
 			(tc.method == "GET" && w.Body.String() != "fixture") || (tc.method == "HEAD" && w.Body.Len() != 0)) {
 			t.Errorf("invalid download %+v", tc)
 		}
+	}
+	r := httptest.NewRequest("GET", "https://other.example.org"+androidPath, nil)
+	r.Header.Set("Sec-Fetch-Site", "cross-site")
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if w.Code != 403 {
+		t.Fatal("installer served on an unconfigured host")
 	}
 	if err := os.WriteFile(filepath.Join(s.root, "index.html"), []byte("<template>mailcraft-android-download</template>"), 0600); err != nil {
 		t.Fatal(err)

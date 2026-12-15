@@ -144,12 +144,14 @@ func (s *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
-		deny()
-		return
-	}
+	// The fixed, public installer accepts links from other sites. Keep the
+	// host check above and the cross-site guard on all private routes below.
 	if r.URL.Path == androidPath {
 		s.serveAndroid(w, r)
+		return
+	}
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
+		deny()
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/reader/") {
