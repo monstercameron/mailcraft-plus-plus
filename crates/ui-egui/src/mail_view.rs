@@ -1386,9 +1386,6 @@ fn message_row_content(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, lo
     // than flagging it again (#2001).
     let complete = m.flag == FlagStatus::Complete;
     let quick = over.then(|| {
-        #[cfg(target_arch = "wasm32")]
-        let delete_tip = tl!("Delete (local only)");
-        #[cfg(not(target_arch = "wasm32"))]
         let delete_tip = tl!("Delete");
         let delete = ui.interact(delete_rect, ui.scope_id().with(("msg_delete", key)), Sense::click()).on_hover_text(delete_tip);
         let flag = ui.interact(flag_target, ui.scope_id().with(("msg_flag", key)), Sense::click()).on_hover_text(if flagged || complete {
@@ -1991,31 +1988,7 @@ fn clicks(app: &mut MailApp, ui: &Ui, resp: &egui::Response, row: &Row, m: &Mess
         crate::gmail_move::menu(app, ui);
         mi(ui, app, "Archive", "mail.archive", json!({}));
         ui.menu_button(tl!("Junk"), |ui| crate::ribbon::junk_menu(ui, app));
-        #[cfg(target_arch = "wasm32")]
-        mi(ui, app, "Delete (Local)", "mail.delete", json!({}));
-        #[cfg(not(target_arch = "wasm32"))]
         mi(ui, app, "Delete", "mail.delete", json!({}));
-        #[cfg(target_arch = "wasm32")]
-        {
-            let eligible = crate::ribbon::gmail_trash_message(app) == Some(id);
-            let ready = eligible && !app.offline();
-            let tip = if app.offline() {
-                tl!("Work online to move messages to Gmail Trash")
-            } else if eligible {
-                tl!("Move this message to Gmail Trash (asks to confirm)")
-            } else {
-                tl!("Select one synced Gmail Inbox message first")
-            };
-            let btn = ui
-                .add_enabled(ready, egui::Button::new(tl!("Move to Gmail Trash…")).min_size(vec2(190.0, 0.0)))
-                .on_hover_text(tip)
-                .on_disabled_hover_text(tip);
-            if ready && btn.clicked() {
-                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("gmail-trash-request"), id));
-                ui.ctx().request_repaint();
-                ui.close();
-            }
-        }
         ui.separator();
         mi(ui, app, "Add to Tasks", "tasks.fromMessage", json!({}));
         mi(ui, app, "Add Sender to Contacts", "people.fromMessage", json!({}));

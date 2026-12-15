@@ -54,7 +54,7 @@ fn gmail_session() -> (Session, Id, Id, Id, Id, Id) {
 fn resolves_selected_gmail_inbox_and_local_moved_messages() {
     let (mut s, _account, _inbox, deleted, _id1, id2) = gmail_session();
 
-    let target = resolve_target(&s, id2).unwrap();
+    let target = resolve_message(&s, id2).unwrap();
     assert_eq!(target.email, "owner@example.org");
     assert_eq!(target.uid_validity, 77);
     assert_eq!(target.uid, 202);
@@ -63,44 +63,36 @@ fn resolves_selected_gmail_inbox_and_local_moved_messages() {
 
     // A message moved locally (e.g. by Jev or local Delete) keeps its original INBOX UID in Pending::Move.
     s.mailbox.move_message(id2, deleted).unwrap();
-    let moved_target = resolve_target(&s, id2).unwrap();
+    let moved_target = resolve_message(&s, id2).unwrap();
     assert_eq!(moved_target.uid, 202);
     assert_eq!(moved_target.uid_validity, 77);
     assert!(moved_target.in_deleted);
 }
 
 #[test]
-fn rejects_multi_select_drafts_non_gmail_and_missing_epoch() {
-    let (mut s, account, inbox, _deleted, id1, id2) = gmail_session();
-
-    // Multi-selection is refused.
-    s.sel.messages = vec![id1, id2];
-    assert!(resolve_target(&s, id2).is_err());
-
-    // Selection mismatch is refused.
-    s.sel.messages = vec![id1];
-    assert!(resolve_target(&s, id2).is_err());
+fn rejects_drafts_non_gmail_and_missing_epoch() {
+    let (mut s, account, inbox, _deleted, _id1, id2) = gmail_session();
 
     // Draft is refused.
     s.sel.messages = vec![id2];
     s.mailbox.message_mut(id2).unwrap().draft = true;
-    assert!(resolve_target(&s, id2).is_err());
+    assert!(resolve_message(&s, id2).is_err());
     s.mailbox.message_mut(id2).unwrap().draft = false;
 
     // Missing UIDVALIDITY epoch is refused.
     s.mailbox.folder_mut(inbox).unwrap().uid_validity = 0;
-    assert!(resolve_target(&s, id2).is_err());
+    assert!(resolve_message(&s, id2).is_err());
     s.mailbox.folder_mut(inbox).unwrap().uid_validity = 77;
 
     // Non-Gmail host is refused.
     s.mailbox.accounts[0].incoming = Some(Server { host: "imap.example.org".into(), port: 993, security: Security::Tls });
-    assert!(resolve_target(&s, id2).is_err());
+    assert!(resolve_message(&s, id2).is_err());
     s.mailbox.accounts[0].incoming = Some(Server { host: "imap.gmail.com".into(), port: 993, security: Security::Tls });
 
     // Message with zero UID and no Pending::Move is refused.
     let local_only = s.mailbox.add_message(Message { account, folder: inbox, uid: 0, subject: "Local".into(), ..Default::default() }).unwrap();
     s.sel.messages = vec![local_only];
-    assert!(resolve_target(&s, local_only).is_err());
+    assert!(resolve_message(&s, local_only).is_err());
 }
 
 #[test]
@@ -118,8 +110,9 @@ fn apply_success_moves_only_target_and_preserves_unrelated_mail_flags_and_jev_st
     let archive = s.mailbox.folder_of_kind(account, FolderKind::Archive).unwrap();
     s.mailbox.pending.push(Pending::Move { account, message: id1, from: "INBOX".into(), uid: 101, synced: None, to: archive });
 
-    let target = resolve_target(&s, id2).unwrap();
+    let target = resolve_message(&s, id2).unwrap();
     assert!(target_still_matches(&s, &target));
+    assert!(stage(&mut s, &target));
     assert!(apply_success(&mut s, &target));
 
     // Target moved to local Deleted Items (not permanently removed), unlinked from Gmail INBOX, flags preserved.
@@ -146,15 +139,15 @@ fn apply_success_moves_only_target_and_preserves_unrelated_mail_flags_and_jev_st
         assert!(!q.pending.contains_key(&202));
         assert!(q.pending.contains_key(&101));
     }
-    // Re-running resolve_target on the now-unlinked message fails cleanly (cannot double-trash).
+    // Re-running resolve_message on the now-unlinked message fails cleanly (cannot double-trash).
     s.sel.messages = vec![id2];
-    assert!(resolve_target(&s, id2).is_err());
+    assert!(resolve_message(&s, id2).is_err());
 }
 
 #[test]
 fn target_mismatch_blocks_apply_and_reply_and_status_errors_are_handled() {
     let (mut s, _account, inbox, _deleted, _id1, id2) = gmail_session();
-    let target = resolve_target(&s, id2).unwrap();
+    let target = resolve_message(&s, id2).unwrap();
 
     // Epoch change invalidates target and prevents local mutation.
     s.mailbox.folder_mut(inbox).unwrap().uid_validity = 78;
@@ -177,4 +170,68 @@ fn target_mismatch_blocks_apply_and_reply_and_status_errors_are_handled() {
     }
     assert_ne!(error_for_status(409), error_for_status(502));
     assert_ne!(error_for_status(404), error_for_status(409));
+}
+
+#[test]
+fn quick_delete_targets_the_clicked_row_and_rolls_back_with_original_flags() {
+    let (mut s, _, inbox, bin, id, other) = gmail_session();
+    assert_eq!(s.sel.messages, vec![other]);
+    let target = plan(&s, &[id]).unwrap().remove(0);
+    assert_eq!(target.uid, 101);
+    assert!(stage(&mut s, &target));
+    assert_eq!(s.mailbox.message(id).unwrap().folder, bin);
+    assert_eq!(s.sel.messages, vec![other]);
+    assert_eq!(s.mailbox.message(other).unwrap().folder, inbox);
+    assert!(restore(&mut s, &target));
+    let msg = s.mailbox.message(id).unwrap();
+    assert_eq!((msg.folder, msg.uid, msg.read), (inbox, 101, true));
+    assert!(s.mailbox.pending.is_empty());
+}
+
+#[test]
+fn filed_mail_can_be_deleted_and_failed_moves_return_to_the_filed_folder() {
+    let (mut s, account, _, bin, _, id) = gmail_session();
+    let archive = s.mailbox.folder_of_kind(account, FolderKind::Archive).unwrap();
+    s.mailbox.move_message(id, archive).unwrap();
+    let target = plan(&s, &[id]).unwrap().remove(0);
+    assert_eq!(target.uid, 202);
+    assert!(stage(&mut s, &target));
+    assert!(restore(&mut s, &target));
+    assert_eq!(s.mailbox.message(id).unwrap().folder, archive);
+    assert!(target_still_matches(&s, &target));
+    assert!(stage(&mut s, &target));
+    assert!(apply_success(&mut s, &target));
+    assert_eq!(s.mailbox.message(id).unwrap().folder, bin);
+    assert!(s.mailbox.pending.is_empty());
+    assert!(plan(&s, &[id]).unwrap().is_empty());
+    assert!(!restore(&mut s, &target));
+}
+
+#[test]
+fn batch_is_pinned_rejects_ambiguous_targets_and_does_not_follow_reused_ids() {
+    let (mut s, account, inbox, _, id, other) = gmail_session();
+    let targets = plan(&s, &[id, other]).unwrap();
+    assert_eq!(targets.iter().map(|t| t.uid).collect::<Vec<_>>(), vec![101, 202]);
+    assert!(plan(&s, &[id, id]).is_err());
+    let draft = s.mailbox.add_message(Message { account, folder: inbox, draft: true, ..Default::default() }).unwrap();
+    assert!(plan(&s, &[draft]).unwrap().is_empty());
+    assert!(plan(&s, &[id, draft]).is_err());
+    s.mailbox.folder_mut(inbox).unwrap().uid_validity = 78;
+    assert!(!stage(&mut s, &targets[0]));
+    assert_eq!(s.mailbox.message(id).unwrap().folder, inbox);
+    s.mailbox.folder_mut(inbox).unwrap().uid_validity = 0;
+    assert!(plan(&s, &[other]).is_err());
+}
+
+#[test]
+fn confirmation_does_not_override_a_later_manual_move() {
+    let (mut s, account, _, _, _, id) = gmail_session();
+    let target = plan(&s, &[id]).unwrap().remove(0);
+    assert!(stage(&mut s, &target));
+    let archive = s.mailbox.folder_of_kind(account, FolderKind::Archive).unwrap();
+    s.mailbox.move_message(id, archive).unwrap();
+    assert!(!restore(&mut s, &target));
+    assert!(apply_success(&mut s, &target));
+    assert_eq!(s.mailbox.message(id).unwrap().folder, archive);
+    assert!(s.mailbox.pending.is_empty());
 }

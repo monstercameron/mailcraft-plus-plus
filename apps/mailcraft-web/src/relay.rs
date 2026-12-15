@@ -289,7 +289,7 @@ async fn sync(req: &SyncRequest, result: &mut SyncResult, cancel: Arc<AtomicBool
         || !req.places.is_empty()
         || !req.gmail_moves.is_empty()
     {
-        result.errors.push("This browser build syncs Inbox flags only. Moves, deletes and filing changes remain local.".into());
+        result.errors.push("Inbox flags and explicit Delete requests sync to Gmail. Folder and filing changes stay in MailCraft.".into());
     }
     if req.push_only {
         return Ok(());

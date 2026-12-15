@@ -20,7 +20,7 @@ For one owner on a password-protected HTTPS origin, enable the Gmail API, config
 
 Review Outbox before enabling delivery. Unlock the site, open `/gmail/connect` on the same origin, and authorize Google’s email identity and Gmail send permission. Reload the app and use **Reply** or **New Email**. The server stores the refresh token encrypted. If Google expires the grant, reconnect on the same page. If a send has an uncertain result, check Gmail Sent before trying again. [Privacy and revocation](PERSONAL-MAIL-PRIVACY.md)
 
-**Move to Gmail Trash** prompts for one message. Recover it in Gmail before Gmail empties Trash. Ordinary Delete, permanent local deletion and automated filing never issue a Gmail purge.
+**Delete** moves a synced message to Deleted Items and then to Gmail Trash, even if you already filed it in MailCraft. A single message moves immediately. Multiple messages need one confirmation. Work online in the active tab. If Gmail doesn’t confirm, MailCraft tries to return the message to its previous folder. Sync Inbox to check the result. To restore the Gmail copy, move it out of Gmail Trash before Gmail empties it. Local drafts and automatic filing stay in MailCraft.
 
 ### Gmail connection checks
 

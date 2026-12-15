@@ -133,7 +133,7 @@ Topic rules beat sender-wide defaults. If two rules have the same strength, the 
 
 Open a message in another language. MailCraft detects the language locally. Choose **Translate to English** to send a bounded excerpt to the configured model. Toggle the original back on to check names and wording. Replies and forwards use the original message.
 
-**Reply** and **Reply All** use the existing editor. On a host without SMTP, [connect Gmail sending over HTTPS](PERSONAL-MAIL.md#gmail-sending-over-https) with a send-only Google permission. **Move to Gmail Trash** asks before moving a single Inbox message. Ordinary **Delete** is local. Neither Jev nor a category rescan moves mail to Gmail Trash.
+**Reply** and **Reply All** use the existing editor. On a host without SMTP, [connect Gmail sending over HTTPS](PERSONAL-MAIL.md#gmail-sending-over-https) with a send-only Google permission. **Delete** moves a synced Gmail message to Deleted Items in MailCraft and Trash in Gmail. Select several messages and confirm once to delete them together. Jev and category rescans only change your MailCraft folders.
 
 [Privacy policy](PERSONAL-MAIL-PRIVACY.md)
 

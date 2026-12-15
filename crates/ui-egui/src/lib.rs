@@ -659,6 +659,10 @@ pub struct Services {
     pub google_testers_only: bool,
     /// An authenticated web relay can sync this account without a local credential.
     pub relay_login: Option<fn(&mailcraft_model::Account) -> bool>,
+    /// Intercept an explicit mail command before the local-only engine runs.
+    /// False leaves drafts and local accounts on the normal path.
+    #[cfg(target_arch = "wasm32")]
+    pub delete_linked: Option<Box<dyn Fn(&Session, &[Id], bool) -> Result<bool, String>>>,
     /// Desktop: whether the system plays animations (Windows' Animation effects), for
     /// File › Options › Animations › Use system setting (#1183). `None` where the system says
     /// nothing MailCraft reads: animations then play unless the owner turns them off.
@@ -3074,6 +3078,25 @@ impl MailApp {
             // dialog, and the command runs below so that the refusal is said as any command's is.
             if self.dialog.is_some() || !matches!(name, "folderProperties" | "wordCount" | "print" | "senders") {
                 return Ok(json!({"pending": name}));
+            }
+        }
+        // Route the user command itself. A later folder move may equally be a
+        // filing rule and must never be treated as a request to trash mail.
+        #[cfg(target_arch = "wasm32")]
+        if matches!(id, "mail.delete" | "mail.deletePermanently")
+            && !self.driven
+            && let Some(handler) = self.services.delete_linked.as_ref()
+            && (params.is_object() || params.is_null())
+            && let Ok(named) = mailcraft_engine::p::ids_strict(&params)
+        {
+            let ids = named.unwrap_or_else(|| self.session.acting_on_now());
+            match handler(&self.session, &ids, self.by_hand) {
+                Ok(true) => return Ok(json!({"pending":"delete"})),
+                Ok(false) => {}
+                Err(why) => {
+                    self.status(why.clone());
+                    return Err(why);
+                }
             }
         }
         // A message not fetched yet is fetched first, and then the command goes on (R3.2); one that

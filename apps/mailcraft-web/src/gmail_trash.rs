@@ -1,12 +1,7 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Deliberate, user-confirmed Gmail Trash move for browser Gmail.
-//!
-//! Ordinary local-only `mail.delete` and Jev filing moves both emit `Pending::Move`
-//! and cannot be safely distinguished after the fact, so Gmail Trash is a separate
-//! explicit action that asks the user to confirm one specific message before
-//! sending `POST /store/gmail-trash`. Never permanently deletes, expunges, or
-//! modifies unrelated messages, flags, or Jev views.
+//! The web Delete command moves linked mail to Deleted Items, then Gmail
+//! Trash. An automated filing move never invokes this command.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 use mailcraft_engine::Session;
@@ -29,7 +24,7 @@ pub struct Target {
     pub message_id: String,
     pub subject: String,
     pub sender: String,
-    pub folder_name: String,
+    pub source: Id,
     pub in_deleted: bool,
 }
 
@@ -81,11 +76,7 @@ fn display_subject(m: &Message) -> String {
     if subject.is_empty() { "(no subject)".to_owned() } else { subject.chars().take(160).collect() }
 }
 
-/// Resolve and validate a single explicitly selected Gmail message.
-pub fn resolve_target(session: &Session, id: Id) -> Result<Target, &'static str> {
-    if session.sel.messages.len() != 1 || session.sel.messages.first().copied() != Some(id) {
-        return Err("Select one Gmail message before moving it to Gmail Trash.");
-    }
+pub(super) fn resolve_message(session: &Session, id: Id) -> Result<Target, &'static str> {
     let mb = &session.mailbox;
     let m = mb.message(id).ok_or("Selected message is no longer available.")?;
     if m.draft {
@@ -117,7 +108,7 @@ pub fn resolve_target(session: &Session, id: Id) -> Result<Target, &'static str>
         message_id: m.message_id.clone(),
         subject: display_subject(m),
         sender: display_sender(m),
-        folder_name: mb.folder_path(m.folder),
+        source: m.folder,
         in_deleted,
     })
 }
@@ -153,6 +144,76 @@ pub fn target_still_matches(session: &Session, target: &Target) -> bool {
     gmail_inbox_uid(mb, m, inbox.id) == Some(target.uid)
 }
 
+/// Resolve explicit IDs, including an unselected row's own Delete icon.
+/// Never infer a remote delete from a move or from the currently focused row.
+pub fn plan(session: &Session, ids: &[Id]) -> Result<Vec<Target>, &'static str> {
+    let mb = &session.mailbox;
+    let mut targets = Vec::new();
+    let mut local = false;
+    let mut seen = std::collections::HashSet::new();
+    for &id in ids {
+        let m = mb.message(id).ok_or("The message is no longer available.")?;
+        let linked = mb
+            .account(m.account)
+            .is_some_and(|a| a.kind == AccountKind::Imap && a.incoming.as_ref().is_some_and(|s| s.host.eq_ignore_ascii_case("imap.gmail.com")))
+            && !m.draft
+            && (m.uid != 0 || mb.pending.iter().any(|p| matches!(p,Pending::Move{message,uid,..} if *message==id && *uid!=0)));
+        if !linked {
+            local = true;
+            continue;
+        }
+        let target = resolve_message(session, id)?;
+        if mb.folder_of_kind(m.account, FolderKind::Deleted).is_none() {
+            return Err("Deleted Items is unavailable. No messages were deleted.");
+        }
+        if !seen.insert((target.account, target.uid_validity, target.uid)) {
+            return Err("A message was listed twice. Refresh the Inbox first.");
+        }
+        targets.push(target);
+    }
+    if local && !targets.is_empty() {
+        return Err("Select Gmail messages and local drafts separately.");
+    }
+    Ok(targets)
+}
+
+// Keep the original Inbox UID in Pending::Move until Gmail confirms. This
+// allows the original folder to be restored on failure without losing flags.
+pub fn stage(session: &mut Session, target: &Target) -> bool {
+    if !target_still_matches(session, target) || !session.mailbox.message(target.message).is_some_and(|m| m.folder == target.source) {
+        return false;
+    }
+    let Some(bin) = session.mailbox.folder_of_kind(target.account, FolderKind::Deleted) else { return false };
+    if target.source != bin && session.mailbox.move_message(target.message, bin).is_err() {
+        return false;
+    }
+    if !target_still_matches(session, target) {
+        if target.source != bin {
+            let _ = session.mailbox.move_message(target.message, target.source);
+        }
+        return false;
+    }
+    session.sel.messages.retain(|id| *id != target.message);
+    session.mailbox_changed();
+    true
+}
+
+pub fn restore(session: &mut Session, target: &Target) -> bool {
+    let mb = &session.mailbox;
+    if !target_still_matches(session, target)
+        || target.in_deleted
+        || mb.folder(target.source).is_none()
+        || mb.folder_of_kind(target.account, FolderKind::Deleted) != mb.message(target.message).map(|m| m.folder)
+    {
+        return false;
+    }
+    if session.mailbox.move_message(target.message, target.source).is_err() {
+        return false;
+    }
+    session.mailbox_changed();
+    true
+}
+
 pub fn request_body(target: &Target) -> Value {
     json!({
         "Email": target.email,
@@ -183,27 +244,19 @@ pub fn error_for_status(status: u16) -> &'static str {
         405 => "This relay does not support Gmail Trash requests. Update the relay.",
         409 => "Gmail sync is paused or Inbox changed. Use Sync Inbox to reconnect, then try again.",
         429 => "Relay is busy. Try again in a moment.",
-        502 => "Gmail could not move this message to Trash with IMAP MOVE. Nothing was changed.",
+        502 => "Gmail did not confirm the move to Trash. Sync Inbox to verify.",
         503 => "Gmail Trash is temporarily unavailable. Check the relay and Gmail connection.",
-        _ => "Could not move this message to Gmail Trash. Nothing was changed.",
+        _ => "Could not confirm the move to Gmail Trash. Sync Inbox to verify.",
     }
 }
 
 /// Apply local state after the relay confirms `UID MOVE` to Gmail Trash succeeded.
 ///
-/// Moves only the single confirmed message into local Deleted Items (never
-/// permanently deletes it), unlinks its Gmail Inbox UID and any pending Inbox
-/// move/delete op for that message, and leaves all unrelated messages, flags,
-/// and Jev views untouched.
+/// Only detach the confirmed Inbox UID. The user may have moved the
+/// staged message elsewhere while the relay was working.
 pub fn apply_success(session: &mut Session, target: &Target) -> bool {
     if !target_still_matches(session, target) {
         return false;
-    }
-    let deleted = session.mailbox.folder_of_kind(target.account, FolderKind::Deleted);
-    if let Some(deleted_id) = deleted
-        && session.mailbox.message(target.message).is_some_and(|m| m.folder != deleted_id)
-    {
-        let _ = session.mailbox.move_message(target.message, deleted_id);
     }
     if let Ok(m) = session.mailbox.message_mut(target.message) {
         m.uid = 0;
@@ -229,7 +282,7 @@ pub fn apply_success(session: &mut Session, target: &Target) -> bool {
 #[cfg(target_arch = "wasm32")]
 mod web_ui {
     use super::*;
-    use mailcraft_ui_egui::{MailApp, theme::Tokens, widgets};
+    use mailcraft_ui_egui::{MailApp, widgets};
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -239,168 +292,191 @@ mod web_ui {
     use wasm_bindgen_futures::{JsFuture, spawn_local};
     use web_sys::{Headers, RequestCache, RequestInit, RequestMode, RequestRedirect, Response};
 
-    const REQUEST_TIMEOUT_MS: u32 = 60_000;
-    const UNREACHABLE: &str = "Could not reach the relay. Check your connection and try again.";
+    // The relay allows 45s for IMAP and up to 30s for the subsequent refresh.
+    const REQUEST_TIMEOUT_MS: u32 = 85_000;
+    const UNREACHABLE: &str = "The relay did not confirm the move. Sync Inbox to check Gmail.";
+
+    #[derive(Clone, Default)]
+    struct Request {
+        targets: Vec<Target>,
+        confirm: bool,
+    }
+
+    pub fn install(services: &mut mailcraft_ui_egui::Services, ctx: &egui::Context) {
+        let wake = ctx.clone();
+        services.delete_linked = Some(Box::new(move |session, ids, by_hand| {
+            let targets = plan(session, ids).map_err(str::to_owned)?;
+            if targets.is_empty() {
+                return Ok(false);
+            }
+            let confirm = targets.len() > 1 || !by_hand;
+            wake.data_mut(|d| d.insert_temp(egui::Id::unique("gmail-trash-request"), Request { targets, confirm }));
+            wake.request_repaint();
+            Ok(true)
+        }));
+    }
+
+    struct Job {
+        target: Target,
+        response: mpsc::Receiver<Result<TrashReply, &'static str>>,
+        stop: Arc<AtomicBool>,
+    }
+    impl Drop for Job {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+        }
+    }
 
     #[derive(Default)]
     pub struct GmailTrash {
-        target: Option<Target>,
-        pending: Option<mpsc::Receiver<Result<TrashReply, &'static str>>>,
-        cancel: Arc<AtomicBool>,
-        error: Option<&'static str>,
+        confirm: Vec<Target>,
+        queue: std::collections::VecDeque<Target>,
+        jobs: Vec<Job>,
+        error: Option<String>,
         refresh_needed: bool,
     }
-
     impl GmailTrash {
+        // The main shortcut router otherwise consumes Escape before web overlays render.
+        pub fn handle_escape(&mut self, ctx: &egui::Context) {
+            if (self.error.is_some() || !self.confirm.is_empty()) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                if self.error.take().is_none() {
+                    self.confirm.clear();
+                }
+                ctx.request_repaint();
+            }
+        }
         pub fn take_refresh(&mut self) -> bool {
             std::mem::take(&mut self.refresh_needed)
         }
-
         pub fn activity(&self, rows: &mut mailcraft_ui_egui::message_activity::MessageActivity) {
-            if self.pending.is_some()
-                && let Some(target) = &self.target
-            {
-                rows.report(target.message, "Moving to Gmail Trash");
+            for job in &self.jobs {
+                rows.report(job.target.message, "Moving to Gmail Trash");
             }
         }
-
-        fn reset(&mut self) {
-            self.cancel.store(true, Ordering::Relaxed);
-            self.target = None;
-            self.pending = None;
-            self.error = None;
+        fn dispatch(&mut self, app: &mut MailApp, ctx: &egui::Context) {
+            while self.jobs.len() < 3
+                && let Some(target) = self.queue.pop_front()
+            {
+                if !crate::web::writer() || app.offline() {
+                    self.queue.clear();
+                    self.error = Some("Delete stopped. Switch to the active tab and work online to delete mail.".into());
+                    return;
+                }
+                if self.jobs.iter().any(|job| job.target.message == target.message) {
+                    continue;
+                }
+                if !stage(&mut app.session, &target) {
+                    self.error = Some("This message changed or could not move to Deleted Items. Sync Inbox and try again.".into());
+                    continue;
+                }
+                let (tx, response) = mpsc::channel();
+                let stop = Arc::new(AtomicBool::new(false));
+                self.jobs.push(Job { target: target.clone(), response, stop: stop.clone() });
+                let wake = ctx.clone();
+                spawn_local(async move {
+                    let result = send_trash(&target, stop).await;
+                    let _ = tx.send(result);
+                    wake.request_repaint();
+                });
+                app.status("Moved to Deleted Items. Updating Gmail Trash…");
+                ctx.request_repaint();
+            }
         }
-
-        fn begin(&mut self, ctx: &egui::Context, target: Target) {
-            let (tx, rx) = mpsc::channel();
-            self.cancel = Arc::new(AtomicBool::new(false));
-            self.pending = Some(rx);
-            self.error = None;
-            let stop = self.cancel.clone();
-            let wake = ctx.clone();
-            spawn_local(async move {
-                let result = send_trash(&target, stop).await;
-                let _ = tx.send(result);
-                wake.request_repaint();
-            });
-        }
-
         pub fn ui(&mut self, app: &mut MailApp, ctx: &egui::Context, demo: bool) {
-            if let Some(id) = ctx.data_mut(|d| d.remove_temp::<Id>(egui::Id::unique("gmail-trash-request")))
-                && !demo
-                && self.pending.is_none()
-                && let Ok(target) = resolve_target(&app.session, id)
-            {
-                self.target = Some(target);
-                self.error = None;
-            }
-
+            let request = ctx.data_mut(|d| d.remove_temp::<Request>(egui::Id::unique("gmail-trash-request")));
             if demo {
-                if self.target.is_some() || self.pending.is_some() {
-                    self.reset();
-                }
+                *self = Self::default();
                 return;
             }
-
-            if let Some(answer) = self.pending.as_ref().map(mpsc::Receiver::try_recv) {
-                match answer {
-                    Ok(Ok(_reply)) => {
-                        self.pending = None;
-                        if let Some(target) = self.target.take() {
-                            let _ = apply_success(&mut app.session, &target);
-                        }
-                        self.error = None;
-                        self.refresh_needed = true;
-                        ctx.request_repaint();
-                        return;
-                    }
-                    Ok(Err(why)) => {
-                        self.pending = None;
-                        self.error = Some(why);
-                    }
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        self.pending = None;
-                        self.error = Some("Gmail Trash request was interrupted. Sync Inbox to verify.");
-                    }
-                    Err(mpsc::TryRecvError::Empty) => {}
+            if let Some(request) = request {
+                if !self.confirm.is_empty() {
+                    app.status("Finish the current delete first.");
+                } else if !crate::web::writer() || app.offline() {
+                    self.error = Some("Work online in the active tab to delete from MailCraft and Gmail.".into());
+                } else if request.confirm {
+                    self.confirm = request.targets;
+                } else {
+                    self.queue.extend(request.targets);
                 }
             }
-
-            let Some(target) = self.target.clone() else {
-                return;
-            };
-
-            if self.pending.is_none() && !target_still_matches(&app.session, &target) {
-                self.reset();
-                return;
-            }
-
-            let busy = self.pending.is_some();
-            if !busy && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.reset();
-                return;
-            }
-
-            let mut open = true;
-            let mut confirmed = false;
-            let mut cancelled = false;
-            let tokens = Tokens::get(ctx);
-            egui::Window::new("Move to Gmail Trash")
-                .id(egui::Id::unique("gmail-trash-confirm"))
-                .collapsible(false)
-                .resizable(false)
-                .default_width(420.0)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    ui.spacing_mut().item_spacing.y = 8.0;
-                    ui.strong("Move this message to Gmail Trash?");
-                    ui.group(|ui| {
-                        ui.label(format!("Account: {}", target.email));
-                        ui.label(format!("From: {}", target.sender));
-                        ui.label(format!("Subject: {}", target.subject));
-                        ui.weak(format!("Current folder: {}", target.folder_name));
-                    });
-                    ui.label(
-                        "Only this message will move to Gmail Trash. You can recover it in Gmail before Gmail empties it from Trash, usually after 30 days.",
-                    );
-                    if target.in_deleted {
-                        ui.weak("This message is already in local Deleted Items. Confirming moves Gmail's Inbox copy to Gmail Trash.");
-                    } else {
-                        ui.weak("Ordinary Delete only moves mail to local Deleted Items.");
+            let mut i = 0;
+            while i < self.jobs.len() {
+                let reply = match self.jobs[i].response.try_recv() {
+                    Ok(answer) => answer,
+                    Err(mpsc::TryRecvError::Empty) => {
+                        i += 1;
+                        continue;
                     }
-
-                    let writer = crate::web::writer();
-                    let ready = !busy && writer && !app.offline() && target_still_matches(&app.session, &target);
-                    if !writer {
-                        ui.weak("Switch to the active editing tab to move messages to Gmail Trash.");
-                    } else if app.offline() {
-                        ui.weak("Work online to move messages to Gmail Trash.");
-                    }
-
-                    if let Some(err) = self.error {
-                        ui.colored_label(tokens.red, err);
-                    }
-
-                    ui.horizontal(|ui| {
-                        if busy {
-                            ui.spinner();
-                            ui.label("Moving to Gmail Trash…");
+                    Err(mpsc::TryRecvError::Disconnected) => Err("Gmail did not confirm the move. Sync Inbox to verify."),
+                };
+                let job = self.jobs.swap_remove(i);
+                if job.target.opening != app.session.openings() {
+                    continue;
+                }
+                self.refresh_needed = true;
+                match reply {
+                    Ok(_) => {
+                        if apply_success(&mut app.session, &job.target) {
+                            app.status("Deleted in MailCraft and moved to Gmail Trash.");
                         } else {
-                            if widgets::primary_button(ui, "Move to Gmail Trash", ready).clicked() && ready {
-                                confirmed = true;
-                            }
-                            if widgets::plain_button(ui, "Cancel").clicked() {
-                                cancelled = true;
-                            }
+                            app.status("Gmail moved the message to Trash. Sync Inbox to refresh the local copy.");
                         }
+                    }
+                    Err(why) => {
+                        let restored = restore(&mut app.session, &job.target);
+                        let status = if restored { "Returned to its previous folder." } else { "Check the message in Deleted Items." };
+                        self.error = Some(format!("{}\n{status} {why}", job.target.subject));
+                        if !self.queue.is_empty() {
+                            self.queue.clear();
+                            app.status("Remaining deletes cancelled.");
+                        }
+                    }
+                }
+                ctx.request_repaint();
+            }
+            if !self.confirm.is_empty() {
+                let mut accept = false;
+                let mut cancel = false;
+                let count = self.confirm.len();
+                let modal = egui::Modal::new(egui::Id::unique("gmail-trash-confirm")).show(ctx, |ui| {
+                    ui.set_width(375.);
+                    ui.heading("Delete mail");
+                    ui.add_space(6.);
+                    if let [one] = self.confirm.as_slice() {
+                        ui.label(&one.sender);
+                        ui.label(&one.subject);
+                        ui.label("Move this message to Deleted Items and Gmail Trash?");
+                    } else {
+                        ui.label(format!("Move {count} messages to Deleted Items and Gmail Trash?"));
+                    }
+                    ui.horizontal(|ui| {
+                        accept = widgets::primary_button(ui, "Delete", true).clicked();
+                        cancel |= widgets::plain_button(ui, "Cancel").clicked();
                     });
                 });
-
-            if confirmed {
-                self.begin(ctx, target);
-            } else if !busy && (!open || cancelled) {
-                self.reset();
+                if cancel || modal.should_close() {
+                    self.confirm.clear();
+                } else if accept {
+                    self.queue.extend(self.confirm.drain(..));
+                }
+            }
+            self.dispatch(app, ctx);
+            if let Some(why) = &self.error {
+                let mut open = true;
+                let mut close = false;
+                egui::Window::new("Delete interrupted")
+                    .resizable(false)
+                    .collapsible(false)
+                    .open(&mut open)
+                    .default_width(370.)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .show(ctx, |ui| {
+                        ui.label(why);
+                        close = widgets::plain_button(ui, "Close").clicked();
+                    });
+                if close || !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.error = None;
+                }
             }
         }
     }
@@ -431,4 +507,4 @@ mod web_ui {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub use web_ui::GmailTrash;
+pub use web_ui::{GmailTrash, install};

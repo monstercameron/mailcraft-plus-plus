@@ -661,22 +661,13 @@ fn header(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, place: Place, pictur
         };
         if place == Place::Pane {
             let spacing = 4.0;
-            #[cfg(target_arch = "wasm32")]
-            let action_label = |label: &'static str, id: &'static str| if id == "mail.delete" { tl!("Delete (Local)") } else { tl!(label) };
-            #[cfg(not(target_arch = "wasm32"))]
-            let action_label = |label: &'static str, _id: &'static str| tl!(label);
-            let buttons = ACTIONS.iter().map(|(_, label, id)| crate::widgets::icon_text_width(ui, action_label(label, id))).sum::<f32>()
+            let buttons = ACTIONS.iter().map(|(_, label, _)| crate::widgets::icon_text_width(ui, tl!(label))).sum::<f32>()
                 + if m.id == 0 { 3.0 * spacing } else { crate::widgets::icon_text_width(ui, react::label()) + 4.0 * spacing };
-            #[cfg(target_arch = "wasm32")]
-            let gmail_trash_label = tl!("Gmail Trash…");
             // Browser-only host actions. Opening the review window does not send any text.
             #[cfg(target_arch = "wasm32")]
             let tools = [("previewLines", tl!("Summarize…"), false), ("edit", tl!("Rewrite…"), true)];
             #[cfg(target_arch = "wasm32")]
-            let buttons = buttons
-                + crate::widgets::icon_text_width(ui, gmail_trash_label)
-                + spacing
-                + tools.iter().map(|(_, name, _)| crate::widgets::icon_text_width(ui, name) + spacing).sum::<f32>();
+            let buttons = buttons + tools.iter().map(|(_, name, _)| crate::widgets::icon_text_width(ui, name) + spacing).sum::<f32>();
             let show_actions = |ui: &mut Ui| {
                 ui.spacing_mut().item_spacing.x = spacing;
                 for (icon, label, id) in ACTIONS {
@@ -687,41 +678,14 @@ fn header(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, place: Place, pictur
                             ui.push_id(("react", m.id), |ui| react::button(app, ui, m));
                         });
                     }
-                    let label = action_label(label, id);
+                    let label = tl!(label);
                     let key = crate::widgets::shortcut_text(app, id);
                     let button = crate::widgets::icon_text_button(ui, icon, label, true);
                     button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-                    #[cfg(target_arch = "wasm32")]
-                    let button = if id == "mail.delete" {
-                        let tip = tl!("Delete locally (does not move in Gmail)");
-                        if key.is_empty() { button.on_hover_text(tip) } else { button.on_hover_text(format!("{tip} ({key})")) }
-                    } else if key.is_empty() {
-                        button
-                    } else {
-                        button.on_hover_text(format!("{label} ({key})"))
-                    };
-                    #[cfg(not(target_arch = "wasm32"))]
                     let button = if key.is_empty() { button } else { button.on_hover_text(format!("{label} ({key})")) };
                     if button.clicked() {
-                        let _ = app.run(id, json!({}));
-                    }
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let eligible = crate::ribbon::gmail_trash_message(app) == Some(m.id);
-                    let ready = eligible && !app.offline();
-                    let tip = if app.offline() {
-                        tl!("Work online to move messages to Gmail Trash")
-                    } else if eligible {
-                        tl!("Move this message to Gmail Trash (asks to confirm)")
-                    } else {
-                        tl!("Select one synced Gmail Inbox message first")
-                    };
-                    let response = crate::widgets::icon_text_button(ui, "delete", gmail_trash_label, ready).on_hover_text(tip);
-                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ready, gmail_trash_label));
-                    if ready && response.clicked() {
-                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("gmail-trash-request"), m.id));
-                        ui.ctx().request_repaint();
+                        let params = if cfg!(target_arch = "wasm32") && id == "mail.delete" && m.id != 0 { json!({"ids":[m.id]}) } else { json!({}) };
+                        let _ = app.run(id, params);
                     }
                 }
                 #[cfg(target_arch = "wasm32")]

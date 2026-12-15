@@ -98,6 +98,9 @@ pub fn start() {
                         let mut services = services(build_inbox, ctx.clone());
                         crate::jmap::install(&mut services, &ctx, hook.clone());
                         crate::relay::install(&mut services, &ctx);
+                        if !page::is_ephemeral(&query()) {
+                            crate::gmail_trash::install(&mut services, &ctx);
+                        }
                         // Their servers' news the moment they have it (#1522).
                         crate::push::install(&mut services, &ctx, hook.clone());
                         let mut session = Session::new(arrival.mailbox);
@@ -326,6 +329,7 @@ impl eframe::App for WebShell {
                 }
             });
         }
+        self.trash.handle_escape(ctx);
         self.app.logic(ctx);
         open_links(ctx);
         // Establish the baseline only after Go has supplied the saved state.
