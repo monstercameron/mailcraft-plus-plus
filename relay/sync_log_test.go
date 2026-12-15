@@ -391,7 +391,7 @@ func TestSyncLogFailureCategoryAndBackoff(t *testing.T) {
 				}
 				if f[1] == "LOGIN" {
 					fmt.Fprintf(b, "%s NO [AUTHENTICATIONFAILED] Invalid credentials for alice.secret@example.org token=abc123\r\n", f[0])
-					return
+					continue
 				}
 				fmt.Fprintf(b, "%s OK done\r\n", f[0])
 			}

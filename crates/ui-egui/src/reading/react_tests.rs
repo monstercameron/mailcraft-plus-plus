@@ -144,9 +144,13 @@ fn the_row_shows_the_sender_not_the_reply_to() {
     let at = button(&h).center();
     click(&mut h, at, PointerButton::Primary, 1);
     assert!(egui::Popup::is_any_open(&h.ctx));
-    assert!(h.state().hit.rect_in(0, "reaction-to", id).is_some(), "the recipient line");
-    assert!(h.query_all_by_label_contains(&from).next().is_some(), "the sender's address is shown");
-    assert!(h.query_all_by_label_contains("attacker.example").next().is_none());
+    let to_rect = h.state().hit.rect_in(0, "reaction-to", id).expect("the recipient line");
+    let expected_to = format!("to {}", super::react::shown(&h.state().session.mailbox.message(id).unwrap().from));
+    let to_label = h.query_by_label(expected_to.as_str()).expect("the sender's address is shown on the reaction-to row");
+    assert!(to_rect.contains(to_label.rect().center()), "the reaction-to label matches its hit rect");
+    let reply_warning = h.query_by_label("Replies go to x@attacker.example").expect("the Reply-To warning banner");
+    assert_ne!(reply_warning.rect(), to_rect, "the Reply-To warning is separate from the reaction-to row");
+    assert_eq!(h.query_all_by_label_contains("attacker.example").count(), 1, "only the Reply-To warning mentions attacker.example");
     let at = option(&h, 0).center();
     click(&mut h, at, PointerButton::Primary, 1);
     let sent = reactions(&h);

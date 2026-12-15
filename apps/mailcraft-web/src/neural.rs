@@ -200,3 +200,42 @@ pub fn totals(mb: &Mailbox, account: Id, choices: &[Label]) -> Vec<(usize, usize
     }
     values
 }
+
+/// Commit a validated Jev decision against the same message and filing vocabulary.
+/// Caller has checked the original INBOX identity and excluded private mail.
+pub fn refile(s: &mut Session, account: Id, id: Id, choices: &[Label], scores: &[f64], affected: &[String], managed: bool) -> Result<()> {
+    if choices.is_empty()
+        || choices != labels(&s.mailbox, account)
+        || scores.len() != choices.len()
+        || scores.iter().any(|p| !(0.0..=1.0).contains(p))
+    {
+        return Err("Filing rules changed. The previous filing is intact.".into());
+    }
+    let mb = &mut s.mailbox;
+    let inbox = mb.folder_of_kind(account, FolderKind::Inbox).ok_or("Inbox unavailable")?;
+    let m = mb
+        .message(id)
+        .filter(|m| m.account == account && !m.draft && (m.folder == inbox || safe_folder(mb, account, m.folder)))
+        .ok_or("Message moved.")?;
+    let mut categories = m.categories.clone();
+    let same = mailcraft_model::sync::same_category;
+    categories.retain(|c| !affected.iter().any(|name| same(c, name)));
+    let mut destination = None;
+    for (label, p) in choices.iter().zip(scores) {
+        if *p >= 0.75 {
+            destination.get_or_insert(label.folder);
+            if !categories.iter().any(|name| same(name, &label.name)) {
+                categories.push(label.name.clone());
+            }
+        }
+    }
+    // Never undo a manual filing. A displaced managed message without a
+    // confident match returns to its original Inbox position.
+    let target = destination.unwrap_or(inbox);
+    if (managed || m.folder == inbox) && target != m.folder {
+        mb.move_message(id, target).map_err(|e| e.to_string())?;
+    }
+    mb.message_mut(id).map_err(|e| e.to_string())?.categories = categories;
+    s.mailbox_changed();
+    Ok(())
+}

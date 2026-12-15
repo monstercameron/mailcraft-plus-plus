@@ -154,6 +154,7 @@ type pageView struct {
 	rev, tag    string
 	visible     map[uint64]bool
 	body        []byte
+	rescan      []byte
 	full        *mailboxDoc
 }
 type mailboxDoc struct {
@@ -385,6 +386,26 @@ func project(base []byte, rev string, page int) (*pageView, error) {
 			pins[m.id] = true
 		}
 	}
+	var history struct {
+		Account uint64
+		Epoch   uint32
+		Pending map[uint32]json.RawMessage
+	}
+	if raw := doc.fields["neuralHistory"]; raw != nil {
+		if err := json.Unmarshal(raw, &history); err != nil || len(history.Pending) > 64 {
+			return nil, errPage
+		}
+	}
+	if history.Account != 0 && history.Epoch != 0 && len(history.Pending) > 0 {
+		for _, m := range doc.slots {
+			if m.id == 0 || m.account != history.Account {
+				continue
+			}
+			if _, ok := history.Pending[m.uid]; ok {
+				pins[m.id] = true
+			}
+		}
+	}
 	if page == 0 {
 		reminderPins(doc, pins, time.Now())
 	}
@@ -397,7 +418,9 @@ func project(base []byte, rev string, page int) (*pageView, error) {
 		visible[id] = true
 	}
 	if len(base) > 0 {
+		restore := projectRescan(doc, visible)
 		view.body, e = doc.encode(rows)
+		restore()
 		if e != nil {
 			return nil, e
 		}
@@ -418,11 +441,19 @@ func (v *pageView) merge(body []byte) (*pageView, []byte, error) {
 	for id := range next.messages {
 		edited[id] = true
 	}
+	q := readQueue(v.full)
+	exposed := map[uint64]bool{}
+	for _, id := range q.window() {
+		exposed[id] = true
+	}
 	for id, old := range v.full.messages {
 		if v.visible[id] {
 			continue
 		}
 		if edited[id] {
+			if exposed[id] {
+				continue
+			}
 			return nil, nil, errPage
 		}
 		next.messages[id] = old
@@ -436,6 +467,7 @@ func (v *pageView) merge(body []byte) (*pageView, []byte, error) {
 			}
 		}
 	}
+	batch := persistRescan(v.full, next, q, edited)
 	merged, e := next.encode(next.messages)
 	if e != nil {
 		return nil, nil, e
@@ -446,5 +478,5 @@ func (v *pageView) merge(body []byte) (*pageView, []byte, error) {
 		return nil, nil, e
 	}
 	rev := fmt.Sprintf("\"%x\"", sha256.Sum256(merged))
-	return &pageView{page: v.page, total: len(full.slots), rev: rev, tag: pageTag(rev, v.page, body), visible: edited}, merged, nil
+	return &pageView{page: v.page, total: len(full.slots), rev: rev, tag: pageTag(rev, v.page, body), visible: edited, rescan: batch}, merged, nil
 }

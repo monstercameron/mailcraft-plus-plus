@@ -1543,6 +1543,15 @@ pub struct Mailbox {
     #[cfg(target_arch = "wasm32")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub neural_queue: Option<crate::neural_queue::Queue>,
+    /// Durable progress for older Gmail neural filtering across pages, pauses and restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::sync::lenient")]
+    pub neural_history: Option<crate::neural_history::HistoryRun>,
+    #[cfg(target_arch = "wasm32")]
+    #[serde(default, skip_serializing)]
+    pub rescan_batch: serde_json::Value,
+    #[cfg(target_arch = "wasm32")]
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub rescan_receipt: serde_json::Value,
     /// Private classifier guidance for individual local category rules.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub neural_guidance: Vec<CategoryGuidance>,
@@ -1824,6 +1833,11 @@ impl Default for Mailbox {
         Mailbox {
             #[cfg(target_arch = "wasm32")]
             neural_queue: None,
+            neural_history: None,
+            #[cfg(target_arch = "wasm32")]
+            rescan_batch: serde_json::Value::Null,
+            #[cfg(target_arch = "wasm32")]
+            rescan_receipt: serde_json::Value::Null,
             neural_guidance: Vec::new(),
             mail_date_reminders: Vec::new(),
             identity_reviews: Vec::new(),
@@ -5309,6 +5323,13 @@ impl Mailbox {
                 }
             }
         }
+        // Guidance belongs to the filing rule and follows this list's rename.
+        let owners: HashSet<Id> = self.accounts.iter().filter(|a| self.category_list_owner(a.id) == list).map(|a| a.id).collect();
+        for g in &mut self.neural_guidance {
+            if owners.contains(&g.account) && same_category(&g.category, from) {
+                g.category = to.clone();
+            }
+        }
         for (i, rule) in renamed {
             if let Some(r) = self.rules.get_mut(i) {
                 *r = rule;
@@ -6304,6 +6325,9 @@ impl Mailbox {
         if self.rules.len() > MAX_RULES {
             self.rules.truncate(MAX_RULES);
             fixed.push(format!("rules cut to {MAX_RULES}"));
+        }
+        if let Some(history) = &mut self.neural_history {
+            history.clamp();
         }
         if self.give_archive_rules_to_owners() {
             fixed.push("rules made for an online archive given to its owner".to_string());

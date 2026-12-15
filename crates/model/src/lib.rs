@@ -50,6 +50,7 @@ mod message;
 pub mod messages;
 #[cfg(test)]
 mod messages_tests;
+pub mod neural_history;
 #[cfg(target_arch = "wasm32")]
 pub mod neural_queue;
 mod note;

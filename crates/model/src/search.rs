@@ -4,7 +4,7 @@
 //!
 //! `budget from:ada has:attachment -draft after:2026-10-01`. Every term must match; `-` in front
 //! of a term excludes what it matches. Keywords: `from`, `to`, `cc`, `subject`, `body`,
-//! `category`, `attachment` (file name), `has:attachment`, `is:unread|read|flagged|important`,
+//! `category`, `attachment` (file name), `has:attachment|summary`, `is:unread|read|flagged|important`,
 //! `gmail:primary|social|promotions|updates|forums` (Gmail's inbox categories, #911: not the
 //! owner's own, which are `category:`), `label:` (a Gmail account's labels of a message, #1153:
 //! anywhere in the label's path, Gmail's own by their name without the backslash, `label:important`),
@@ -19,6 +19,9 @@
 //! is made on a day: [`Query::on`].
 //! A space after a keyword's colon is allowed (`from: ada`); a keyword with nothing after it yet
 //! asks for nothing. Inside double quotes, `\"` is a double quote and `\\` a backslash.
+//! `has:summary` and `-has:summary` match messages by whether they have a non-empty saved summary
+//! ([`Message::list_summary`], trimmed of whitespace) and keep the entire search local (never sent
+//! to a server, even alongside other terms).
 //!
 //! A word matches the start of a word, ignoring case and accents (`meet` finds "Meeting",
 //! `gvozdar` finds "Gvožđar"); a phrase, its words one after another ([`crate::words`]). `from:`,
@@ -66,6 +69,8 @@ enum Kind {
     /// Text in one of Gmail's labels of a message (#1153).
     Label(String),
     HasAttachment,
+    /// A message with a non-empty saved summary (`Message::list_summary`, trimmed); local only.
+    HasSummary,
     Unread,
     Read,
     Flagged,
@@ -326,7 +331,12 @@ fn keyword_kind(body: &str) -> Option<Kind> {
         "gmail" => Kind::Gmail(crate::GmailCategory::parse(&v)?),
         "label" | "labels" => Kind::Label(v),
         "attachment" | "attachments" => words_in(ATTACHMENT, &v),
-        "has" | "hasattachment" | "hasattachments" => match v.to_ascii_lowercase().as_str() {
+        "has" => match v.to_ascii_lowercase().as_str() {
+            "attachment" | "attachments" | "yes" | "true" => Kind::HasAttachment,
+            "summary" => Kind::HasSummary,
+            _ => return None,
+        },
+        "hasattachment" | "hasattachments" => match v.to_ascii_lowercase().as_str() {
             "attachment" | "attachments" | "yes" | "true" => Kind::HasAttachment,
             _ => return None,
         },
@@ -443,7 +453,7 @@ const OFFERED: &[&str] = &[
 
 /// What `is:` and `has:` take.
 const IS_VALUES: &[&str] = &["unread", "read", "flagged", "important"];
-const HAS_VALUES: &[&str] = &["attachment"];
+const HAS_VALUES: &[&str] = &["attachment", "summary"];
 
 /// A suggestion for the word being typed in the search box (#308): what the list shows, and what
 /// goes in place of that word when it is taken.
@@ -914,12 +924,28 @@ impl Query {
         self.words_of(i).is_some_and(|(fields, _)| fields & BODY != 0)
     }
 
+    /// Whether any term checks a message's saved summary (`has:summary` or `-has:summary`).
+    pub fn checks_summary(&self) -> bool {
+        self.terms.iter().any(|t| matches!(t.kind, Kind::HasSummary))
+    }
+
+    /// Whether any term can only be evaluated locally (`has:summary` or `-has:summary`): such a
+    /// query stays local and sends nothing to a server, even when combined with other terms.
+    pub fn is_local_only(&self) -> bool {
+        self.checks_summary()
+    }
+
     /// The query split for a server's search (R6.2): words, phrases and `from:`, `to:`, `cc:`,
     /// `subject:`, `body:` and `attachment:` with them, `has:attachment`, and `importance:` high
     /// or low go to the server; a term with `-` in front, `is:`, `category:`, dates, normal
     /// importance, and whatever is past [`MAX_SERVER_TERMS`] are left to check here. A message the
-    /// server finds for the first matches the whole query when it matches the second.
+    /// server finds for the first matches the whole query when it matches the second. A query with
+    /// a local-only term (`has:summary` or `-has:summary`) sends nothing to the server and keeps
+    /// every term local.
     pub fn for_server(&self) -> ServerQuery {
+        if self.is_local_only() {
+            return ServerQuery { terms: Vec::new(), local: self.clone() };
+        }
         let mut out = ServerQuery::default();
         for term in &self.terms {
             let sent = match (&term.kind, term.negate) {
@@ -1093,6 +1119,7 @@ impl Query {
                         // (Neither with files nor without, when its server can't say, #1520.)
                         Kind::HasAttachment if m.parts_sealed => return Some(false),
                         Kind::HasAttachment => m.has_attachments(),
+                        Kind::HasSummary => m.list_summary.as_deref().is_some_and(|s| !s.trim().is_empty()),
                         Kind::Unread => !m.read,
                         Kind::Read => m.read,
                         Kind::Flagged => m.flag == FlagStatus::Flagged,

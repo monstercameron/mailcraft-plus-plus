@@ -66,6 +66,8 @@ mod sharing_tests;
 mod signature;
 #[cfg(test)]
 mod signature_tests;
+#[cfg(test)]
+mod summary_controls_tests;
 pub(crate) mod svg;
 #[cfg(test)]
 mod svg_tests;
@@ -73,6 +75,7 @@ mod svg_tests;
 mod svg_wide_stroke_tests;
 #[cfg(test)]
 mod tests;
+pub mod translation;
 pub(crate) mod unsubscribe;
 mod view;
 mod warnings;
@@ -105,6 +108,7 @@ pub(crate) fn let_go(app: &mut MailApp, ctx: &egui::Context) {
     view::Store::let_go(ctx);
     mail_dates::forget(ctx);
     quick_codes::forget(ctx);
+    translation::forget(ctx);
     app.remote_pictures.let_go(ctx);
     // A message being written keeps the faces its fonts were read for: it is laid out again with
     // every keystroke, and a face dropped under it would be read all over again (#1493).
@@ -231,6 +235,32 @@ fn draft_bar(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>) {
     app.hit.add("draftBar", 0, r.response.rect);
 }
 
+/// Keep only a local fold flag per mailbox opening and message. The clipboard
+/// action receives the same bounded plain text as the label, never the MIME body.
+#[cfg(any(target_arch = "wasm32", test))]
+fn summary_controls(ui: &mut Ui, opening: u64, id: u64, summary: &str) {
+    let key = egui::Id::unique(("reading-summary-collapsed", opening, id));
+    let mut collapsed = ui.data(|data| data.get_temp::<bool>(key)).unwrap_or(false);
+    let ink = ui.visuals().strong_text_color();
+    let text = || summary.chars().take(4000).collect::<String>();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8., 4.);
+        ui.label(egui::RichText::new(tl!("Summary")).font(semibold(13.)).color(ink))
+            .on_hover_text(tl!("AI-generated summary saved only in MailCraft"));
+        if ui.small_button(tl!("Copy summary")).clicked() {
+            ui.ctx().copy_text(text());
+        }
+        if ui.small_button(if collapsed { tl!("Expand") } else { tl!("Collapse") }).clicked() {
+            collapsed = !collapsed;
+            ui.data_mut(|data| data.insert_temp(key, collapsed));
+        }
+    });
+    if !collapsed {
+        ui.add_space(4.);
+        ui.add(egui::Label::new(egui::RichText::new(text()).font(regular(13.))).wrap().selectable(true));
+    }
+}
+
 /// One message in the room `ui` has: its header, its attachments, and its body, which scrolls.
 /// The reading pane shows the selected message with it, and a message window its own.
 pub fn show_message(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, place: Place) {
@@ -316,29 +346,24 @@ pub fn show_message(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, place: Pla
                 egui::Frame::NONE.inner_margin(egui::Margin { left: 20, right: 20, top: 12, bottom: 24 }).show(ui, |ui| {
                     // This is a view of saved metadata, never part of the MIME document,
                     // quoted message, editor, attachment list or original selection.
-                    #[cfg(target_arch = "wasm32")]
+                    #[cfg(any(target_arch = "wasm32", test))]
                     if matches!(place, Place::Pane | Place::Window(_))
                         && stored
-                        && !m.draft
-                        && !m.parts_sealed
-                        && !m.has_original()
-                        && !m.looks_protected()
-                        && let Some(summary) = m.list_summary.as_deref().filter(|s| !s.trim().is_empty())
+                        && let Some(summary) = crate::mail_view::summary_hover::saved_summary(m)
+                        && !m.body_is_kept()
+                        && !m.kept.as_ref().is_some_and(|k| k.failed)
+                        && m.held.is_empty()
+                        && crate::mail_view::summary_hover::is_eligible(app, m)
                     {
                         let width = (room.width() - 56.).clamp(48., MAX_BODY_WIDTH);
                         let tint = ui.visuals().selection.bg_fill;
-                        let ink = ui.visuals().strong_text_color();
                         let note = egui::Frame::NONE
                             .fill(tint.gamma_multiply(0.13))
                             .corner_radius(5.)
                             .inner_margin(egui::Margin::symmetric(12, 10))
                             .show(ui, |ui| {
                                 ui.set_width((width - 24.).max(24.));
-                                ui.label(egui::RichText::new(tl!("Summary")).font(semibold(13.)).color(ink))
-                                    .on_hover_text(tl!("AI-generated summary saved only in MailCraft"));
-                                ui.add_space(4.);
-                                let bounded = summary.chars().take(4000).collect::<String>();
-                                ui.add(egui::Label::new(egui::RichText::new(bounded).font(regular(13.))).wrap().selectable(true));
+                                summary_controls(ui, app.session.openings(), m.id, summary);
                             });
                         let r = note.response.rect;
                         ui.painter().line_segment(
@@ -347,7 +372,7 @@ pub fn show_message(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, place: Pla
                         );
                         ui.add_space(14.);
                     }
-                    if matches!(place, Place::Pane | Place::Window(_))
+                    let showing_translation = if matches!(place, Place::Pane | Place::Window(_))
                         && stored
                         && !m.draft
                         && !m.unfetched
@@ -384,8 +409,13 @@ pub fn show_message(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, place: Pla
                         }
                         quick_codes::show(app, ui, m, place, width);
                         mail_dates::show(app, ui, m, place, width);
+                        translation::show(app, ui, m, place, width)
+                    } else {
+                        false
+                    };
+                    if !showing_translation {
+                        view::show(app, ui, m, place, access);
                     }
-                    view::show(app, ui, m, place, access);
                 });
                 keyed_scroll(app, ui, place);
             });
@@ -631,13 +661,22 @@ fn header(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, place: Place, pictur
         };
         if place == Place::Pane {
             let spacing = 4.0;
-            let buttons = ACTIONS.iter().map(|(_, label, _)| crate::widgets::icon_text_width(ui, tl!(label))).sum::<f32>()
+            #[cfg(target_arch = "wasm32")]
+            let action_label = |label: &'static str, id: &'static str| if id == "mail.delete" { tl!("Delete (Local)") } else { tl!(label) };
+            #[cfg(not(target_arch = "wasm32"))]
+            let action_label = |label: &'static str, _id: &'static str| tl!(label);
+            let buttons = ACTIONS.iter().map(|(_, label, id)| crate::widgets::icon_text_width(ui, action_label(label, id))).sum::<f32>()
                 + if m.id == 0 { 3.0 * spacing } else { crate::widgets::icon_text_width(ui, react::label()) + 4.0 * spacing };
+            #[cfg(target_arch = "wasm32")]
+            let gmail_trash_label = tl!("Gmail Trash…");
             // Browser-only host actions. Opening the review window does not send any text.
             #[cfg(target_arch = "wasm32")]
             let tools = [("previewLines", tl!("Summarize…"), false), ("edit", tl!("Rewrite…"), true)];
             #[cfg(target_arch = "wasm32")]
-            let buttons = buttons + tools.iter().map(|(_, name, _)| crate::widgets::icon_text_width(ui, name) + spacing).sum::<f32>();
+            let buttons = buttons
+                + crate::widgets::icon_text_width(ui, gmail_trash_label)
+                + spacing
+                + tools.iter().map(|(_, name, _)| crate::widgets::icon_text_width(ui, name) + spacing).sum::<f32>();
             let show_actions = |ui: &mut Ui| {
                 ui.spacing_mut().item_spacing.x = spacing;
                 for (icon, label, id) in ACTIONS {
@@ -648,13 +687,41 @@ fn header(app: &mut MailApp, ui: &mut Ui, m: &Arc<Message>, place: Place, pictur
                             ui.push_id(("react", m.id), |ui| react::button(app, ui, m));
                         });
                     }
-                    let label = tl!(label);
+                    let label = action_label(label, id);
                     let key = crate::widgets::shortcut_text(app, id);
                     let button = crate::widgets::icon_text_button(ui, icon, label, true);
                     button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+                    #[cfg(target_arch = "wasm32")]
+                    let button = if id == "mail.delete" {
+                        let tip = tl!("Delete locally (does not move in Gmail)");
+                        if key.is_empty() { button.on_hover_text(tip) } else { button.on_hover_text(format!("{tip} ({key})")) }
+                    } else if key.is_empty() {
+                        button
+                    } else {
+                        button.on_hover_text(format!("{label} ({key})"))
+                    };
+                    #[cfg(not(target_arch = "wasm32"))]
                     let button = if key.is_empty() { button } else { button.on_hover_text(format!("{label} ({key})")) };
                     if button.clicked() {
                         let _ = app.run(id, json!({}));
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let eligible = crate::ribbon::gmail_trash_message(app) == Some(m.id);
+                    let ready = eligible && !app.offline();
+                    let tip = if app.offline() {
+                        tl!("Work online to move messages to Gmail Trash")
+                    } else if eligible {
+                        tl!("Move this message to Gmail Trash (asks to confirm)")
+                    } else {
+                        tl!("Select one synced Gmail Inbox message first")
+                    };
+                    let response = crate::widgets::icon_text_button(ui, "delete", gmail_trash_label, ready).on_hover_text(tip);
+                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ready, gmail_trash_label));
+                    if ready && response.clicked() {
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("gmail-trash-request"), m.id));
+                        ui.ctx().request_repaint();
                     }
                 }
                 #[cfg(target_arch = "wasm32")]

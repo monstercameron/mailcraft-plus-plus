@@ -316,6 +316,53 @@ fn nothing_goes_to_the_server_for_a_search_it_cant_understand() {
     assert!(s.run("sync.graphSearchRequest", &json!({})).is_err());
 }
 
+#[test]
+fn has_summary_stays_local_even_with_words_across_graph_and_ews_accounts() {
+    let (mut s, _, owner, _) = session();
+    let ews_params = json!({"email": "ews@example.org", "kind": "exchange", "ews": {"url": "https://mail.example.org/EWS/Exchange.asmx"}});
+    let ews = s.run("account.add", &ews_params).unwrap()["id"].as_u64().unwrap();
+    let inbox = s.mailbox.folder_by_server(owner, "in").unwrap();
+    let ews_inbox = s.mailbox.folder_of_kind(ews, FolderKind::Inbox).unwrap();
+    let with_summary = s
+        .mailbox
+        .add_message(Message {
+            account: owner,
+            folder: inbox,
+            subject: "Budget review".into(),
+            list_summary: Some("  Approve Q4 numbers  ".into()),
+            date: NOW,
+            received: NOW,
+            ..Default::default()
+        })
+        .unwrap();
+    let blank_summary = s
+        .mailbox
+        .add_message(Message {
+            account: ews,
+            folder: ews_inbox,
+            subject: "Budget draft".into(),
+            list_summary: Some(" \t\n ".into()),
+            date: NOW - 60,
+            received: NOW - 60,
+            ..Default::default()
+        })
+        .unwrap();
+    s.mailbox_changed();
+
+    for q in
+        ["has:summary", "-has:summary", "budget has:summary", "budget -has:summary", "from:ada@example.org has:summary", "received:today has:summary"]
+    {
+        search(&mut s, q, "everywhere");
+        assert!(crate::cmd::search_server::offered_reason(&s).is_some(), "{q}");
+        assert!(s.run("sync.graphSearchRequest", &json!({})).is_err(), "{q}");
+    }
+
+    search(&mut s, "budget has:summary", "everywhere");
+    assert_eq!(s.rows().iter().map(|r| r.id).collect::<Vec<_>>(), [with_summary]);
+    search(&mut s, "budget -has:summary", "everywhere");
+    assert_eq!(s.rows().iter().map(|r| r.id).collect::<Vec<_>>(), [blank_summary]);
+}
+
 /// #493: Current Mailbox and Subfolders ask the account in view alone, for all of it; what comes
 /// back is kept as the search here keeps it: the mailbox without Deleted Items, or what is under
 /// the folder in view.

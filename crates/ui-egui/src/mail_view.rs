@@ -20,6 +20,7 @@ use crate::{MailApp, icons};
 pub(crate) mod columns;
 mod mail_reminders;
 mod server_rows;
+pub(crate) mod summary_hover;
 
 /// What a drag out of the message list carries: the messages to file in the folder they are
 /// let go over (`nav::folder_row` takes them).
@@ -794,6 +795,7 @@ fn list_body(app: &mut MailApp, ui: &mut Ui, in_columns: bool) {
     let swipe_scope = crate::swipe::Scope { opening: app.session.openings(), folder: app.session.view.folder, list: ui.scope_id() };
     if rows.is_empty() {
         crate::swipe::reconcile(ui, swipe_scope, |_, _| false);
+        summary_hover::reset(ui.ctx());
         let r = ui.available_rect_before_wrap();
         // Painting the placeholder alone takes no space: keep the panel at its chosen size,
         // including while its splitter is dragged in an empty folder or search.
@@ -877,6 +879,7 @@ fn list_body(app: &mut MailApp, ui: &mut Ui, in_columns: bool) {
     if let Some(to) = ui.ctx().data_mut(|d| d.remove_temp::<f32>(egui::Id::unique("message_list_scroll_to"))) {
         area = area.vertical_scroll_offset(to);
     }
+    let mut hover = summary_hover::Collector::begin(ui.ctx(), swipe_scope);
     let out = area.show_viewport(ui, |ui, viewport| {
         // The bar's looks are the bar's alone.
         ui.set_style(plain);
@@ -921,7 +924,7 @@ fn list_body(app: &mut MailApp, ui: &mut Ui, in_columns: bool) {
             if row.folded.is_none() {
                 let rect = Rect::from_min_size(pos2(origin.x, origin.y + top), vec2(width, row_h));
                 let shade = shaded.get(i).copied().unwrap_or(false);
-                message_row(app, ui, row, rect, Look { drawn: &drawn, focus, shade, in_columns }, swipe_scope);
+                message_row(app, ui, row, rect, Look { drawn: &drawn, focus, shade, in_columns }, swipe_scope, &mut hover);
             }
         }
         if below > 0.0 {
@@ -931,6 +934,7 @@ fn list_body(app: &mut MailApp, ui: &mut Ui, in_columns: bool) {
     if arrows {
         scroll_arrows(app, ui, lane, &out, row_h);
     }
+    hover.finish(app, ui, out.state.clamped_offset().y);
 }
 
 /// How wide the folder a search result is in may be drawn: the time's column.
@@ -1171,18 +1175,28 @@ struct Look<'a> {
     in_columns: bool,
 }
 
-fn message_row(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, look: Look<'_>, scope: crate::swipe::Scope) {
+fn message_row(
+    app: &mut MailApp,
+    ui: &mut Ui,
+    row: &Row,
+    rect: Rect,
+    look: Look<'_>,
+    scope: crate::swipe::Scope,
+    hover: &mut summary_hover::Collector,
+) {
     let over = ui.rect_contains_pointer(rect) && egui::DragAndDrop::payload::<MessageDrag>(ui.ctx()).is_none();
     let swipe = crate::swipe::input(ui, scope, (row.id, row.copy), &row.members, over, rect.width(), (app.ui.swipe_left, app.ui.swipe_right));
     if let Some((action, members)) = swipe.completed
         && let Some(command) = action.command()
     {
+        hover.note_suppressed();
         let _ = app.run(command, json!({"ids": members}));
         return;
     }
     if swipe.offset.abs() < 0.1 {
-        return message_row_content(app, ui, row, rect, look);
+        return message_row_content(app, ui, row, rect, look, Some(hover));
     }
+    hover.note_suppressed();
     let t = Tokens::get(ui.ctx());
     let (background, ink) = if swipe.action == crate::swipe::Action::Delete {
         (t.red, if ui.visuals().dark_mode { t.ink_on_light } else { Color32::WHITE })
@@ -1210,11 +1224,13 @@ fn message_row(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, look: Look
     p.rect_filled(moved, 0.0, t.surface);
     ui.scope(|ui| {
         ui.set_clip_rect(rect.intersect(ui.clip_rect()));
-        message_row_content(app, ui, row, moved, look);
+        message_row_content(app, ui, row, moved, look, None);
     });
 }
 
-fn message_row_content(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, look: Look<'_>) {
+fn message_row_content(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, look: Look<'_>, hover: Option<&mut summary_hover::Collector>) {
+    let row_rect = rect;
+    let visible_rect = row_rect.intersect(ui.clip_rect());
     let Look { drawn, focus, shade, in_columns } = look;
     let t = Tokens::get(ui.ctx());
     // The shared pointer, not a copy of the message.
@@ -1251,7 +1267,7 @@ fn message_row_content(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, lo
     let said = (lines > 0).then(|| {
         let original = || preview(ui, words_of, usize::from(lines) * 200, |m, n| mailcraft_engine::list::row_preview(&app.session, m, n));
         #[cfg(target_arch = "wasm32")]
-        if !app.ui.scan_excluded(&m) && !m.draft && !m.parts_sealed && !m.has_original() && !m.looks_protected() {
+        if summary_hover::is_eligible(app, &m) {
             // The host consumes only visible cache misses. Rows just outside the viewport
             // are laid out for scrolling too, but should never trigger a download or AI call.
             let request = || {
@@ -1327,7 +1343,11 @@ fn message_row_content(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, lo
     // than flagging it again (#2001).
     let complete = m.flag == FlagStatus::Complete;
     let quick = over.then(|| {
-        let delete = ui.interact(delete_rect, ui.scope_id().with(("msg_delete", key)), Sense::click()).on_hover_text(tl!("Delete"));
+        #[cfg(target_arch = "wasm32")]
+        let delete_tip = tl!("Delete (local only)");
+        #[cfg(not(target_arch = "wasm32"))]
+        let delete_tip = tl!("Delete");
+        let delete = ui.interact(delete_rect, ui.scope_id().with(("msg_delete", key)), Sense::click()).on_hover_text(delete_tip);
         let flag = ui.interact(flag_target, ui.scope_id().with(("msg_flag", key)), Sense::click()).on_hover_text(if flagged || complete {
             tl!("Clear flag")
         } else {
@@ -1429,13 +1449,12 @@ fn message_row_content(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, lo
         icons::paint(p, at, if row.open { "expanded" } else { "collapsed" }, if arrow.hovered() { t.text } else { t.icon }, t.accent);
     }
 
-    if in_columns {
+    let activity_hovered = if in_columns {
         // The count is the conversation's in every folder, as the row's lines give it (#503).
         let count = if row.conversation() { row.size() } else { 1 };
         columns::paint(app, ui, &m, rect, unread, count, row.under.is_some(), false);
-        if let Some(tip) = crate::message_activity::MessageActivity::tooltip(ui.ctx(), &row.members) {
-            crate::message_activity::paint(ui, (row.id, row.copy), pos2(rect.min.x + 11., rect.center().y), t.accent_text, tip);
-        }
+        let activity_hovered = crate::message_activity::MessageActivity::tooltip(ui.ctx(), &row.members)
+            .is_some_and(|tip| crate::message_activity::paint(ui, (row.id, row.copy), pos2(rect.min.x + 11., rect.center().y), t.accent_text, tip));
         if let Some((delete, flag)) = &quick {
             let flag_icon = if complete { "complete" } else { "flag" };
             for (resp, at, icon) in [(delete, delete_rect, "delete"), (flag, flag_target, flag_icon)] {
@@ -1446,6 +1465,7 @@ fn message_row_content(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, lo
                 icons::paint(p, Rect::from_center_size(at.center(), vec2(16.0, 16.0)), icon, ink, t.accent);
             }
         }
+        activity_hovered
     } else {
         row_lines(
             app,
@@ -1469,7 +1489,14 @@ fn message_row_content(app: &mut MailApp, ui: &mut Ui, row: &Row, rect: Rect, lo
                 row_bottom,
                 under,
             },
-        );
+        )
+    };
+    if let Some(hover) = hover {
+        let arrow_hovered = arrow.as_ref().is_some_and(egui::Response::hovered);
+        let quick_hovered = quick.as_ref().is_some_and(|(delete, flag)| delete.hovered() || flag.hovered());
+        let over_tool = read_hovered || arrow_hovered || quick_hovered || activity_hovered;
+        let row_hovered = resp.hovered() && ui.ctx().pointer_hover_pos().is_some_and(|p| visible_rect.contains(p));
+        hover.observe(app, ui, &m, row.copy, row_rect, visible_rect, row_hovered, over_tool);
     }
 
     // Quick actions over the row under the pointer.
@@ -1551,7 +1578,7 @@ struct LineLook<'a> {
 }
 
 /// The row's lines: who, the subject, the time, the marks and the preview (not in columns, #344).
-fn row_lines(app: &mut MailApp, ui: &mut Ui, m: Arc<Message>, row: &Row, rect: Rect, look: &LineLook) {
+fn row_lines(app: &mut MailApp, ui: &mut Ui, m: Arc<Message>, row: &Row, rect: Rect, look: &LineLook) -> bool {
     let LineLook {
         unread,
         overdue,
@@ -1708,9 +1735,8 @@ fn row_lines(app: &mut MailApp, ui: &mut Ui, m: Arc<Message>, row: &Row, rect: R
     let activity = crate::message_activity::MessageActivity::tooltip(ui.ctx(), &row.members).filter(|_| who_end - who_x > 30.);
     let who_end = if activity.is_some() { who_end - 19. } else { who_end };
     let w = paint_clipped(p, pos2(who_x, line1), (who_end - who_x).max(0.0), &who, who_font, who_color);
-    if let Some(tip) = activity {
-        crate::message_activity::paint(ui, (row.id, row.copy), pos2(who_x + w + 11., line1), ink(t.accent_text), tip);
-    }
+    let activity_hovered =
+        activity.is_some_and(|tip| crate::message_activity::paint(ui, (row.id, row.copy), pos2(who_x + w + 11., line1), ink(t.accent_text), tip));
     app.hit.add("messageSender", row.id, Rect::from_min_max(pos2(left, line1 - 7.0), pos2(who_x + w, line1 + 7.0)));
 
     // The subject's line, with the time at its end.
@@ -1812,6 +1838,7 @@ fn row_lines(app: &mut MailApp, ui: &mut Ui, m: Arc<Message>, row: &Row, rect: R
         let clip = Rect::from_min_max(pos2(left, rect.min.y), pos2(preview_end, row_bottom)).intersect(p.clip_rect());
         p.with_clip_rect(clip).galley(pos2(left, rect.min.y + PREVIEW_TOP), galley, t.text_dim);
     }
+    activity_hovered
 }
 
 fn clicks(app: &mut MailApp, ui: &Ui, resp: &egui::Response, row: &Row, m: &Message, selected: bool) {
@@ -1899,7 +1926,31 @@ fn clicks(app: &mut MailApp, ui: &Ui, resp: &egui::Response, row: &Row, m: &Mess
         crate::gmail_move::menu(app, ui);
         mi(ui, app, "Archive", "mail.archive", json!({}));
         ui.menu_button(tl!("Junk"), |ui| crate::ribbon::junk_menu(ui, app));
+        #[cfg(target_arch = "wasm32")]
+        mi(ui, app, "Delete (Local)", "mail.delete", json!({}));
+        #[cfg(not(target_arch = "wasm32"))]
         mi(ui, app, "Delete", "mail.delete", json!({}));
+        #[cfg(target_arch = "wasm32")]
+        {
+            let eligible = crate::ribbon::gmail_trash_message(app) == Some(id);
+            let ready = eligible && !app.offline();
+            let tip = if app.offline() {
+                tl!("Work online to move messages to Gmail Trash")
+            } else if eligible {
+                tl!("Move this message to Gmail Trash (asks to confirm)")
+            } else {
+                tl!("Select one synced Gmail Inbox message first")
+            };
+            let btn = ui
+                .add_enabled(ready, egui::Button::new(tl!("Move to Gmail Trash…")).min_size(vec2(190.0, 0.0)))
+                .on_hover_text(tip)
+                .on_disabled_hover_text(tip);
+            if ready && btn.clicked() {
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("gmail-trash-request"), id));
+                ui.ctx().request_repaint();
+                ui.close();
+            }
+        }
         ui.separator();
         mi(ui, app, "Add to Tasks", "tasks.fromMessage", json!({}));
         mi(ui, app, "Add Sender to Contacts", "people.fromMessage", json!({}));
@@ -1951,6 +2002,8 @@ mod overlay_scroll_tests;
 mod pane_width_tests;
 #[cfg(test)]
 mod readability_tests;
+#[cfg(test)]
+mod summary_hover_tests;
 #[cfg(test)]
 mod wheel_scroll_tests;
 

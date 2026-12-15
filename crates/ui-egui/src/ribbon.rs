@@ -213,6 +213,7 @@ pub(crate) fn usable(app: &MailApp, ctx: &egui::Context, item: &Item) -> bool {
     #[cfg(target_arch = "wasm32")]
     match item.key {
         "web.assistant" => return assistant_message(app).is_some(),
+        "web.gmailTrash" => return !app.offline() && gmail_trash_message(app).is_some(),
         "web.neuralMailFilter" => return true,
         "web.syncInbox" => return !app.syncing() && !app.offline() && app.enabled("ui.sync"),
         _ => {}
@@ -606,7 +607,47 @@ fn pressed(ui: &Ui, command: &'static str) -> &'static str {
 #[cfg(target_arch = "wasm32")]
 fn assistant_message(app: &MailApp) -> Option<Id> {
     let m = app.session.reading_message()?;
-    (app.session.sel.messages.len() == 1 && !m.partly_here() && !m.parts_sealed && !m.body_is_kept() && !m.draft && !m.has_original() && !m.looks_protected()).then_some(m.id)
+    (app.session.sel.messages.len() == 1
+        && !m.partly_here()
+        && !m.parts_sealed
+        && !m.body_is_kept()
+        && !m.draft
+        && !m.has_original()
+        && !m.looks_protected())
+    .then_some(m.id)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn gmail_trash_message(app: &MailApp) -> Option<Id> {
+    if app.session.sel.messages.len() != 1 {
+        return None;
+    }
+    let m = app.session.reading_message()?;
+    if m.id == 0 || m.draft || app.session.sel.messages.first().copied() != Some(m.id) {
+        return None;
+    }
+    let mb = &app.session.mailbox;
+    let account = mb.account(m.account)?;
+    if account.is_shared()
+        || account.kind != mailcraft_model::AccountKind::Imap
+        || !account.incoming.as_ref().is_some_and(|s| s.host.eq_ignore_ascii_case("imap.gmail.com"))
+        || account.email.is_empty()
+    {
+        return None;
+    }
+    let key = mb.imap_key(m)?;
+    (key.uid != 0 && key.uid_validity != 0 && key.remote.eq_ignore_ascii_case("INBOX")).then_some(m.id)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn gmail_trash_tip(app: &MailApp) -> &'static str {
+    if app.offline() {
+        "Work online to move messages to Gmail Trash"
+    } else if gmail_trash_message(app).is_some() {
+        "Move the selected message to Gmail Trash (asks to confirm)"
+    } else {
+        "Select one synced Gmail Inbox message first"
+    }
 }
 
 /// One stack on the classic ribbon, one section on the simplified ribbon.
@@ -643,9 +684,27 @@ fn home_mail(app: &MailApp) -> Tab {
         g(
             "Delete",
             vec![
+                #[cfg(target_arch = "wasm32")]
+                Item {
+                    tip: "Delete locally (does not move in Gmail)",
+                    ..Item::big("delete", "Delete (Local)", "mail.delete", no()).at(1, 1).plain()
+                },
+                #[cfg(not(target_arch = "wasm32"))]
                 Item::big("delete", "Delete", "mail.delete", no()).at(1, 1).plain(),
                 Item::big("archive", "Archive", "mail.archive", no()).at(1, 2).plain(),
                 junk.under("mail.delete"),
+                #[cfg(target_arch = "wasm32")]
+                Item::small("delete", "Move to Gmail Trash…", gmail_trash_tip(app), "web.gmailTrash", no()).under("mail.delete"),
+                #[cfg(target_arch = "wasm32")]
+                Item::small(
+                    "deletePermanently",
+                    "Delete Permanently (Local)",
+                    "Remove from this browser copy only (does not delete in Gmail)",
+                    "mail.deletePermanently",
+                    no(),
+                )
+                .under("mail.delete"),
+                #[cfg(not(target_arch = "wasm32"))]
                 Item::small("deletePermanently", "Delete Permanently", "Delete Permanently", "mail.deletePermanently", no()).under("mail.delete"),
             ],
         ),
@@ -2440,6 +2499,15 @@ fn run_ribbon_command(app: &mut MailApp, ui: &Ui, command: &'static str, params:
         "web.assistant" => {
             if let Some(id) = assistant_message(app) {
                 ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("reading-assistant"), (id, false)));
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
+        "web.gmailTrash" => {
+            if !app.offline()
+                && let Some(id) = gmail_trash_message(app)
+            {
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("gmail-trash-request"), id));
                 ui.ctx().request_repaint();
             }
             return;

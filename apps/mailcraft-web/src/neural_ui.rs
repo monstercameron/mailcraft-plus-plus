@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! MailCraft owns classification, selection, rule order and mutations.
+use crate::history_plan;
 use crate::mirror::{self, request};
 use crate::neural::{self, Label};
 use crate::spam;
 use mailcraft_engine::cmd::account::{apply_sync, sync_request};
+use mailcraft_model::neural_history::PAUSE_DELAY;
 use mailcraft_model::neural_queue::{PARALLEL, Queue, Retry};
 use mailcraft_model::sync::SyncResult;
 use mailcraft_model::{FolderKind, Id, Message, Rgb};
@@ -19,9 +21,19 @@ use std::{
         mpsc,
     },
 };
+#[path = "neural_history.rs"]
+mod history;
 #[path = "identity.rs"]
 mod identity;
+#[path = "neural_rescan.rs"]
+mod rescan;
 type Result<T> = std::result::Result<T, String>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JobKind {
+    Incoming,
+    Manual,
+    History,
+}
 enum Screening {
     Scored(Option<f64>),
     Review(serde_json::Value),
@@ -36,6 +48,7 @@ struct Scan {
     rx: mpsc::Receiver<Result<mirror::Index>>,
 }
 struct Job {
+    rescan: Option<rescan::Check>,
     id: Id,
     account: Id,
     epoch: u32,
@@ -43,7 +56,7 @@ struct Job {
     opening: u64,
     identity: String,
     labels: Vec<Label>,
-    auto: bool,
+    kind: JobKind,
     stop: Arc<AtomicBool>,
     downloading: Arc<AtomicBool>,
     reviewing: bool,
@@ -52,7 +65,12 @@ struct Job {
 }
 #[derive(Default)]
 pub struct Filter {
+    rescan: rescan::Worker,
     identities: identity::Scanner,
+    history: history::HistoryController,
+    history_active: bool,
+    history_progress: Option<(u32, u32)>,
+    history_reopened: Option<u64>,
     exclusion: String,
     exclusion_note: &'static str,
     wizard: Option<crate::category_wizard::Wizard>,
@@ -147,7 +165,7 @@ impl CategoryEditor {
             ui.strong(title);
             ui.add(egui::TextEdit::multiline(field).desired_width(f32::INFINITY).desired_rows(2).char_limit(240).hint_text(example));
         }
-        ui.weak("Jev uses these details on future checks. Use general examples without private information. Existing mail stays in place.");
+        ui.weak("Use general examples without private information. Editing a rule schedules a Jev recheck of its mail after one minute. Further changes restart the timer.");
         if !self.error.is_empty() {
             ui.label(&self.error);
         }
@@ -198,7 +216,7 @@ impl Filter {
         }
     }
     pub fn running(&self) -> bool {
-        !self.active.is_empty() || !self.queue.is_empty()
+        !self.active.is_empty() || !self.queue.is_empty() || self.history_active
     }
     fn enqueue(&mut self, ids: Vec<Id>, ctx: &egui::Context) {
         self.ran = 0;
@@ -214,11 +232,19 @@ impl Filter {
             return format!("Luna · {reviewing} reviewing");
         }
         if !self.active.is_empty() || !self.queue.is_empty() {
-            if self.requested > self.ran && self.running() {
+            if self.requested > self.ran && (!self.queue.is_empty() || self.active.iter().any(|j| j.kind == JobKind::Manual)) {
                 format!("Jev  {} / {}", self.ran, self.requested)
+            } else if let Some((done, total)) = self.history_progress
+                && self.history_active
+            {
+                format!("Jev history  {} / {}", done, total.max(done))
             } else {
                 format!("Jev · {} active", self.active.len())
             }
+        } else if let Some((done, total)) = self.history_progress
+            && self.history_active
+        {
+            format!("Jev history  {} / {}", done, total.max(done))
         } else if self.waiting > 0 {
             format!("Jev · {} waiting", self.waiting)
         } else if auto {
@@ -227,22 +253,28 @@ impl Filter {
             "Jev idle".into()
         }
     }
-    fn cancel(&mut self, automatic: bool) {
+    fn cancel_kind(&mut self, kind: JobKind) {
         self.active.retain(|job| {
-            if job.auto != automatic {
+            if job.kind != kind {
                 return true;
             }
             job.stop.store(true, Ordering::Relaxed);
             false
         });
-        if automatic {
-            self.scan = None;
-            self.caught_up = false;
-            self.scan_retry = Retry::default();
-            self.waiting = 0;
-        } else {
-            self.queue.clear();
-            self.manual_wait.clear();
+        match kind {
+            JobKind::Incoming => {
+                self.scan = None;
+                self.caught_up = false;
+                self.scan_retry = Retry::default();
+                self.waiting = 0;
+            }
+            JobKind::Manual => {
+                self.queue.clear();
+                self.manual_wait.clear();
+            }
+            JobKind::History => {
+                self.history.clear_inflight();
+            }
         }
     }
     fn exclusions(&mut self, app: &mut MailApp, ui: &mut egui::Ui) {
@@ -295,26 +327,36 @@ impl Filter {
         });
     }
 
-    fn begin(&mut self, app: &MailApp, account: Id, id: Id, auto: bool, ctx: &egui::Context) -> Result<()> {
+    fn begin(&mut self, app: &MailApp, account: Id, id: Id, kind: JobKind, ctx: &egui::Context) -> Result<()> {
+        self.begin_check(app, account, id, kind, ctx, None)
+    }
+    fn begin_check(&mut self, app: &MailApp, account: Id, id: Id, kind: JobKind, ctx: &egui::Context, rescan: Option<rescan::Check>) -> Result<()> {
+        let rechecking = rescan.is_some();
         let mb = &app.session.mailbox;
         let m = mb
             .message(id)
-            .filter(|m| m.account == account && Some(m.folder) == mb.folder_of_kind(account, FolderKind::Inbox) && !m.draft && m.uid != 0)
+            .filter(|m| {
+                m.account == account && !m.draft && (rechecking || (Some(m.folder) == mb.folder_of_kind(account, FolderKind::Inbox) && m.uid != 0))
+            })
             .ok_or("Select a received Inbox message.")?;
         if app.ui.scan_excluded(m) {
             return Err("Skipped an excluded address.".into());
         }
         let excluded = app.ui.never_scan.clone();
-        let epoch = mb.folder(m.folder).ok_or("Inbox unavailable")?.uid_validity;
+        let (epoch, uid) = if rechecking {
+            let source = mb.imap_key(m).filter(|k| k.remote.eq_ignore_ascii_case("INBOX")).ok_or("Source changed")?;
+            (source.uid_validity, source.uid)
+        } else {
+            (mb.folder(m.folder).ok_or("Inbox unavailable")?.uid_validity, m.uid)
+        };
         let labels = neural::labels(mb, account);
-        let check_spam = app.ui.neural_spam && spam::eligible(mb, account, id);
+        let check_spam = !rechecking && app.ui.neural_spam && spam::eligible(mb, account, id);
         let second_pass = app.ui.neural_luna_review && check_spam;
         if labels.is_empty() && !app.ui.neural_spam {
             return Err("Add a label and destination first.".into());
         }
         let (tx, rx) = mpsc::channel();
         let id = m.id;
-        let uid = m.uid;
         let key = app.session.mailbox.account(account).ok_or("Account unavailable")?.email.clone();
         let subject = m.subject.chars().take(350).collect::<String>();
         let sender = m.from.email.chars().take(256).collect::<String>();
@@ -324,6 +366,7 @@ impl Filter {
         let stop = Arc::new(AtomicBool::new(false));
         let downloading = Arc::new(AtomicBool::new(m.unfetched));
         self.active.push(Job {
+            rescan,
             reviewing: false,
             waiting: None,
             downloading: downloading.clone(),
@@ -334,7 +377,7 @@ impl Filter {
             opening: app.session.openings(),
             identity: identity.clone(),
             labels: labels.clone(),
-            auto,
+            kind,
             stop: stop.clone(),
             rx,
         });
@@ -342,7 +385,7 @@ impl Filter {
         wasm_bindgen_futures::spawn_local(async move {
             let answer: Result<Decision> = async {
                 if private {
-                    return Ok((vec![0.0; labels.len()], Screening::Scored(None)));
+                    return Ok((if rechecking { Vec::new() } else { vec![0.0; labels.len()] }, Screening::Scored(None)));
                 }
                 // With only spam screening enabled, protected senders need no model call or retry.
                 if labels.is_empty() && !check_spam {
@@ -359,11 +402,12 @@ impl Filter {
                                     return Err("Message changed. Sync first.".into());
                                 }
                                 if excluded.matches(&msg) || !crate::list_summaries::allowed(&msg) {
-                                    return Ok((vec![0.0; labels.len()], Screening::Scored(None)));
+                                    return Ok((if rechecking { Vec::new() } else { vec![0.0; labels.len()] }, Screening::Scored(None)));
                                 }
                                 text(&msg)
                             }
                             // An oversized attachment never blocks a header-only decision.
+                            Err(mirror::TOO_LARGE) if rechecking => return Ok((Vec::new(), Screening::Scored(None))),
                             Err(mirror::TOO_LARGE) => String::new(),
                             Err(e) => return Err(e.into()),
                         }
@@ -372,7 +416,7 @@ impl Filter {
                 downloading.store(false, Ordering::Relaxed);
                 ctx.request_repaint();
                 if mailcraft_ui_egui::reading::contains_message_code(&subject, &body) {
-                    return Ok((vec![0.0; labels.len()], Screening::Scored(None)));
+                    return Ok((if rechecking { Vec::new() } else { vec![0.0; labels.len()] }, Screening::Scored(None)));
                 }
                 let state = json!({"sender":sender,"subject":subject,"excerpt":body});
                 let mut scores = Vec::new();
@@ -415,13 +459,13 @@ impl Filter {
         let mb = &app.session.mailbox;
         let Some(f) = mb.folder_of_kind(account, FolderKind::Inbox).and_then(|id| mb.folder(id)) else { return };
         if scope.0 != account || scope.1 != f.uid_validity || scope.1 == 0 {
-            self.cancel(true);
+            self.cancel_kind(JobKind::Incoming);
             self.notice = "Inbox identity changed. Enable the filter again after sync.".into();
             app.ui.neural_after = None;
             return;
         }
         if mb.neural_queue.as_ref().is_none_or(|q| q.scope() != scope) {
-            self.cancel(true);
+            self.cancel_kind(JobKind::Incoming);
             app.session.mailbox.neural_queue = Some(Queue::new(scope));
             app.session.mailbox_changed();
         }
@@ -495,6 +539,7 @@ impl Filter {
         Ok(uids.len())
     }
     fn collect(&mut self, app: &mut MailApp, account: Id, now: u64, ctx: &egui::Context) {
+        let mut pause_history = false;
         for index in (0..self.active.len()).rev() {
             let Some(active) = self.active.get_mut(index) else { continue };
             let answer = if let Some(ready) = active.waiting.take() {
@@ -511,6 +556,10 @@ impl Filter {
             if job.account != account || job.opening != app.session.openings() {
                 continue;
             }
+            if let Some(check) = &job.rescan {
+                self.collect_rescan(app, &job, check, answer);
+                continue;
+            }
             let current = mb.message(job.id).is_some_and(|m| {
                 !app.ui.scan_excluded(m)
                     && m.account == account
@@ -520,10 +569,20 @@ impl Filter {
                     && mb.folder(m.folder).is_some_and(|f| f.kind == FolderKind::Inbox && f.uid_validity == job.epoch)
             });
             if !current {
+                let mut changed = false;
                 if let Some(q) = app.session.mailbox.neural_queue.as_mut()
                     && q.epoch == job.epoch
                     && q.finish(job.uid)
                 {
+                    changed = true;
+                }
+                if let Some(h) = app.session.mailbox.neural_history.as_mut()
+                    && h.epoch == job.epoch
+                    && h.record_skip(job.uid)
+                {
+                    changed = true;
+                }
+                if changed {
                     app.session.mailbox_changed();
                 }
                 self.notice = "Skipped an item that changed while filtering.".into();
@@ -601,45 +660,83 @@ impl Filter {
             });
             match result {
                 Ok(summary) => {
-                    if cleared && job.auto {
+                    if cleared && job.kind == JobKind::Incoming {
                         self.identities.consider(app, &job);
                     }
                     self.processed.insert(job.id);
                     self.manual_wait.remove(&job.id);
+                    let mut changed = false;
                     if let Some(q) = app.session.mailbox.neural_queue.as_mut()
                         && q.epoch == job.epoch
                         && q.finish(job.uid)
                     {
+                        changed = true;
+                    }
+                    let moved_to_junk = app
+                        .session
+                        .mailbox
+                        .message(job.id)
+                        .is_some_and(|m| Some(m.folder) == app.session.mailbox.folder_of_kind(account, FolderKind::Junk));
+                    let moved_out = app
+                        .session
+                        .mailbox
+                        .message(job.id)
+                        .is_some_and(|m| Some(m.folder) != app.session.mailbox.folder_of_kind(account, FolderKind::Inbox));
+                    if let Some(h) = app.session.mailbox.neural_history.as_mut()
+                        && h.epoch == job.epoch
+                        && h.record_outcome(job.uid, moved_out, moved_to_junk)
+                    {
+                        changed = true;
+                    }
+                    if changed {
                         app.session.mailbox_changed();
                     }
-                    if job.auto {
-                        self.background_checked += 1;
-                    } else {
-                        self.ran += 1;
-                        if app
-                            .session
-                            .mailbox
-                            .message(job.id)
-                            .is_some_and(|m| Some(m.folder) != app.session.mailbox.folder_of_kind(account, FolderKind::Inbox))
-                        {
-                            self.filed += 1;
+                    match job.kind {
+                        JobKind::Incoming => self.background_checked += 1,
+                        JobKind::Manual => {
+                            self.ran += 1;
+                            if moved_out {
+                                self.filed += 1;
+                            }
                         }
+                        JobKind::History => {}
                     }
                     self.notice = summary;
                 }
                 Err(reason) => {
-                    self.notice = reason;
-                    if job.auto {
-                        if let Some(q) = app.session.mailbox.neural_queue.as_mut() {
-                            q.retry(job.uid, now);
-                            app.session.mailbox_changed();
+                    self.notice = reason.clone();
+                    match job.kind {
+                        JobKind::Incoming => {
+                            if let Some(q) = app.session.mailbox.neural_queue.as_mut() {
+                                q.retry(job.uid, now);
+                                app.session.mailbox_changed();
+                            }
                         }
-                    } else {
-                        self.manual_wait.entry(job.id).or_default().fail(now);
-                        self.queue.push_back(job.id);
+                        JobKind::Manual => {
+                            self.manual_wait.entry(job.id).or_default().fail(now);
+                            self.queue.push_back(job.id);
+                        }
+                        JobKind::History => {
+                            if let Some(h) = app.session.mailbox.neural_history.as_mut()
+                                && h.epoch == job.epoch
+                            {
+                                if history_plan::is_reconnect_error(&reason) {
+                                    h.reset_retry(job.uid);
+                                    h.pause("Gmail is paused and an older message body is not cached yet. Use Sync Inbox, then Resume.");
+                                    pause_history = true;
+                                } else if h.retry(job.uid, now).is_some_and(|d| d >= PAUSE_DELAY) {
+                                    h.pause(format!("Paused after repeated errors: {reason}"));
+                                    pause_history = true;
+                                }
+                                app.session.mailbox_changed();
+                            }
+                        }
                     }
                 }
             }
+        }
+        if pause_history {
+            self.cancel_kind(JobKind::History);
         }
     }
     // Keep at most three MIME downloads in memory while up to ten small
@@ -647,17 +744,43 @@ impl Filter {
     fn loading_limit(&self) -> bool {
         self.active.iter().filter(|j| j.downloading.load(Ordering::Relaxed)).count() >= 3
     }
+    fn sync_history_status(&mut self, app: &MailApp) {
+        let hist_running = app.session.mailbox.neural_history.as_ref().is_some_and(|h| h.is_running());
+        self.history_active = hist_running || self.active.iter().any(|j| j.kind == JobKind::History);
+        self.history_progress =
+            app.session.mailbox.neural_history.as_ref().filter(|h| h.is_running()).map(|h| (h.processed_count(), h.total.max(h.processed_count())));
+    }
     fn drive(&mut self, app: &mut MailApp, account: Id, ctx: &egui::Context) {
         self.identities.drive(app, account, ctx);
         if !crate::web::writer() {
             if self.running() {
-                self.cancel(true);
-                self.cancel(false);
+                self.cancel_kind(JobKind::Incoming);
+                self.cancel_kind(JobKind::Manual);
+                self.cancel_kind(JobKind::History);
             }
+            self.history_active = false;
+            self.history_progress = None;
             return;
         }
         let now = js_sys::Date::now() as u64;
+        self.read_rescan(app);
         self.collect(app, account, now, ctx);
+        let active_history_jobs = self.active.iter().any(|j| j.kind == JobKind::History);
+        self.history.maybe_complete(app, active_history_jobs, &mut self.notice);
+        let hist_running = match self.history.preflight(app, account, now) {
+            Ok(active) => active,
+            Err(msg) => {
+                self.cancel_kind(JobKind::History);
+                self.notice = msg;
+                false
+            }
+        };
+        if hist_running {
+            let active_jobs = !self.active.is_empty() || !self.queue.is_empty() || self.scan.is_some();
+            let subview = self.editor.is_some() || self.wizard.is_some();
+            self.history.maybe_navigate(app, now, active_jobs, subview, self.open, &mut self.notice);
+        }
+        self.sync_history_status(app);
         if app.offline() || crate::storage::status() != "Synced" {
             return;
         }
@@ -668,6 +791,7 @@ impl Filter {
             }
         }
         let mut running: HashSet<_> = self.active.iter().map(|job| job.uid).collect();
+        let mut incoming_blocked = false;
         if let Some(scope) = app.ui.neural_after
             && let Some(q) = &app.session.mailbox.neural_queue
             && q.scope() == scope
@@ -678,6 +802,7 @@ impl Filter {
             let ids: HashMap<_, _> = mb.messages_in(inbox).filter(|m| !m.draft).map(|m| (m.uid, m.id)).collect();
             for uid in due {
                 if self.loading_limit() {
+                    incoming_blocked = true;
                     break;
                 }
                 let Some(id) = ids
@@ -694,7 +819,7 @@ impl Filter {
                 if self.queue.contains(&id) {
                     continue;
                 }
-                if let Err(reason) = self.begin(app, account, id, true, ctx) {
+                if let Err(reason) = self.begin(app, account, id, JobKind::Incoming, ctx) {
                     self.notice = reason;
                     if let Some(q) = app.session.mailbox.neural_queue.as_mut() {
                         q.retry(uid, now);
@@ -705,31 +830,110 @@ impl Filter {
                 }
             }
         }
+        if !incoming_blocked {
+            self.drive_rescan(app, account, ctx, now);
+            running.extend(self.active.iter().map(|job| job.uid));
+        }
         // A waiting retry never occupies a network slot or blocks more recent mail.
-        for _ in 0..self.queue.len() {
-            if self.active.len() >= PARALLEL || self.loading_limit() {
-                break;
-            }
-            let Some(id) = self.queue.pop_front() else { break };
-            if self.manual_wait.get(&id).is_some_and(|r| r.due > now) {
-                self.queue.push_back(id);
-                continue;
-            }
-            if self.active.iter().any(|job| job.id == id) {
-                continue;
-            }
-            if let Err(reason) = self.begin(app, account, id, false, ctx) {
-                self.notice = reason;
-                self.manual_wait.remove(&id);
+        if !incoming_blocked {
+            for _ in 0..self.queue.len() {
+                if self.active.len() >= PARALLEL || self.loading_limit() {
+                    break;
+                }
+                let Some(id) = self.queue.pop_front() else { break };
+                if self.manual_wait.get(&id).is_some_and(|r| r.due > now) {
+                    self.queue.push_back(id);
+                    continue;
+                }
+                if self.active.iter().any(|job| job.id == id) {
+                    continue;
+                }
+                let uid = app.session.mailbox.message(id).map_or(0, |m| m.uid);
+                if let Err(reason) = self.begin(app, account, id, JobKind::Manual, ctx) {
+                    self.notice = reason;
+                    self.manual_wait.remove(&id);
+                } else if uid != 0 {
+                    running.insert(uid);
+                }
             }
         }
+        // Historical backfill runs after incoming and manual items within the 10-job combined cap.
+        if app.session.mailbox.neural_history.as_ref().is_some_and(|h| h.is_running()) {
+            self.history.poll_batch(app, account, ctx, now, &mut self.notice);
+            if !incoming_blocked && let Some(inbox) = app.session.mailbox.folder_of_kind(account, FolderKind::Inbox) {
+                let slots = PARALLEL.saturating_sub(self.active.len());
+                let due =
+                    app.session.mailbox.neural_history.as_ref().filter(|h| h.is_running()).map(|h| h.due(now, &running, slots)).unwrap_or_default();
+                let incoming_pending: HashSet<u32> = app
+                    .session
+                    .mailbox
+                    .neural_queue
+                    .as_ref()
+                    .filter(|q| Some(q.scope()) == app.ui.neural_after)
+                    .into_iter()
+                    .flat_map(|q| q.pending.keys().copied())
+                    .collect();
+                let ids: HashMap<_, _> = app.session.mailbox.messages_in(inbox).filter(|m| !m.draft).map(|m| (m.uid, m.id)).collect();
+                for uid in due {
+                    if self.active.len() >= PARALLEL || self.loading_limit() {
+                        break;
+                    }
+                    if incoming_pending.contains(&uid) {
+                        continue;
+                    }
+                    let Some(id) = ids.get(&uid).copied() else {
+                        if let Some(h) = app.session.mailbox.neural_history.as_mut()
+                            && h.record_skip(uid)
+                        {
+                            app.session.mailbox_changed();
+                        }
+                        continue;
+                    };
+                    if self.queue.contains(&id) {
+                        continue;
+                    }
+                    if self.processed.contains(&id) || app.session.mailbox.message(id).is_some_and(|m| app.ui.scan_excluded(m)) {
+                        if let Some(h) = app.session.mailbox.neural_history.as_mut()
+                            && h.record_skip(uid)
+                        {
+                            app.session.mailbox_changed();
+                        }
+                        continue;
+                    }
+                    if let Err(reason) = self.begin(app, account, id, JobKind::History, ctx) {
+                        self.notice = reason.clone();
+                        if let Some(h) = app.session.mailbox.neural_history.as_mut() {
+                            if h.retry(uid, now).is_some_and(|d| d >= PAUSE_DELAY) {
+                                h.pause(format!("Paused after repeated errors: {reason}"));
+                            }
+                            app.session.mailbox_changed();
+                        }
+                    } else {
+                        running.insert(uid);
+                    }
+                }
+            }
+            let active_history_jobs = self.active.iter().any(|j| j.kind == JobKind::History);
+            self.history.maybe_complete(app, active_history_jobs, &mut self.notice);
+            let active_jobs = !self.active.is_empty() || !self.queue.is_empty() || self.scan.is_some();
+            let subview = self.editor.is_some() || self.wizard.is_some();
+            self.history.maybe_navigate(app, now, active_jobs, subview, self.open, &mut self.notice);
+        }
+        self.sync_history_status(app);
         let queued = app.session.mailbox.neural_queue.as_ref().filter(|q| Some(q.scope()) == app.ui.neural_after);
-        let pending = queued.into_iter().flat_map(|q| q.pending.values()).chain(self.manual_wait.values());
-        let delayed: Vec<_> = pending.filter(|r| r.due > now).map(|r| r.due).collect();
-        self.waiting = delayed.len() + usize::from(self.scan_retry.delay > 0);
+        let hist_queued = app.session.mailbox.neural_history.as_ref().filter(|h| h.is_running());
+        let delayed: Vec<u64> = queued
+            .into_iter()
+            .flat_map(|q| q.pending.values().map(|r| r.due))
+            .chain(self.manual_wait.values().map(|r| r.due))
+            .chain(hist_queued.into_iter().flat_map(|h| h.pending.values().map(|r| r.due)))
+            .filter(|&due| due > now)
+            .collect();
+        self.waiting = delayed.len() + usize::from(self.scan_retry.delay > 0) + usize::from(self.history.scan_retry.delay > 0);
         self.retry_in = delayed
             .into_iter()
             .chain((self.scan_retry.delay > 0).then_some(self.scan_retry.due))
+            .chain((self.history.scan_retry.delay > 0).then_some(self.history.scan_retry.due))
             .min()
             .unwrap_or(now)
             .saturating_sub(now)
@@ -739,6 +943,13 @@ impl Filter {
         let key = egui::Id::unique("neural-mail-filter");
         if ctx.data_mut(|d| d.remove_temp::<bool>(key)).unwrap_or(false) {
             self.open = true;
+        }
+        let opening = app.session.openings();
+        if self.history_reopened != Some(opening) {
+            self.history_reopened = Some(opening);
+            if history::HistoryController::take_reopen_window() && app.session.mailbox.neural_history.as_ref().is_some_and(|h| h.is_running()) {
+                self.open = true;
+            }
         }
         self.drive(app, account, ctx);
         if self.running() {
@@ -753,7 +964,7 @@ impl Filter {
             if let Some(editor)=&mut self.editor{
                 let ready=crate::web::writer() && crate::storage::status()=="Synced";
                 if let Some(saved)=editor.show(app,account,ui,ready) {
-                    if saved {app.save_rule_changes(ctx); self.notice=format!("{} updated. Jev will use it on the next check.",editor.name.trim());}
+                    if saved {app.save_rule_changes(ctx); self.notice=format!("{} updated. Jev will use the updated guidance.",editor.name.trim());}
                     self.editor=None;
                 }
                 return;
@@ -767,7 +978,6 @@ impl Filter {
                 return;
             }
             let labels=neural::labels(&app.session.mailbox,account);
-            let busy=self.running();
             let version=(account,app.session.openings(),app.session.rev());
             if self.counted_at!=Some(version){
                 self.counts=neural::totals(&app.session.mailbox,account,&labels);
@@ -832,10 +1042,9 @@ impl Filter {
             ui.separator();
             let inbox=app.session.mailbox.folder_of_kind(account,FolderKind::Inbox);
             let ids:Vec<Id>=app.session.sel.messages.iter().copied().filter(|id|app.session.mailbox.message(*id).is_some_and(|m|!app.ui.scan_excluded(m)&&Some(m.folder)==inbox&&m.uid!=0&&!m.draft)).collect();
-            let ready=crate::web::writer()&&!busy&&(!labels.is_empty()||app.ui.neural_spam)&&!app.offline()&&!app.syncing()&&crate::storage::status()=="Synced";
             let mut auto=app.ui.neural_after.is_some();
             if ui.add_enabled(crate::web::writer()&&(!labels.is_empty()||app.ui.neural_spam||auto),egui::Checkbox::new(&mut auto,"Automatically filter incoming mail on every page")).changed(){
-                self.cancel(true);
+                self.cancel_kind(JobKind::Incoming);
                 app.ui.neural_after=if auto{
                     inbox.and_then(|id|app.session.mailbox.folder(id)).filter(|f|f.uid_validity!=0).map(|f|(account,f.uid_validity,f.uid_seen))
                 }else{None};
@@ -859,18 +1068,49 @@ impl Filter {
             }else{
                 ui.weak("TypeSafe Jev receives the sender, subject and up to 2,400 characters of text. Attachments stay private. Filing changes only MailCraft.");
             }
+            ui.separator();
+            self.rescan_ui(app,ui);
+            let mut history_actions = history::UiActions::default();
+            self.history.ui(app, account, ui, !labels.is_empty() || app.ui.neural_spam, &mut history_actions, &mut self.notice);
+            if history_actions.cancel_history {
+                self.stop_rescan();
+                self.cancel_kind(JobKind::History);
+            }
+            if history_actions.reset_processed {
+                self.processed.clear();
+            }
+            if history_actions.resync_filed {
+                // Only an explicit full rerun should forget previous decisions from this tab.
+                self.processed.clear();
+                self.resync_filed(app, account);
+            }
+            self.sync_history_status(app);
+            let busy = self.running();
+            let ready = crate::web::writer()&&!busy&&(!labels.is_empty()||app.ui.neural_spam)&&!app.offline()&&!app.syncing()&&crate::storage::status()=="Synced";
+            if busy {
+                ctx.request_repaint_after(std::time::Duration::from_millis(300));
+            }
+            ui.separator();
             ui.horizontal(|ui|{
                 if busy{
                     ui.spinner();
                     ui.strong(self.status(false));
                     if ui.button("Stop").clicked(){
-                        if self.active.iter().any(|j|j.auto){
+                        if self.active.iter().any(|j|j.kind==JobKind::Incoming){
                             app.ui.neural_after=None;
                             app.session.mailbox.neural_queue=None;
                             app.session.mailbox_changed();
-                            self.cancel(true);
+                            self.cancel_kind(JobKind::Incoming);
                         }
-                        self.cancel(false);self.notice="Stopped".into();
+                        if self.history_active {
+                            if let Some(h)=app.session.mailbox.neural_history.as_mut() {
+                                h.pause("Paused by user.");
+                                app.session.mailbox_changed();
+                            }
+                            self.cancel_kind(JobKind::History);
+                            self.sync_history_status(app);
+                        }
+                        self.stop_rescan(); self.cancel_kind(JobKind::Manual);self.notice="Stopped".into();
                     }
                 }else{
                     let mut recent=neural::recent(&app.session.mailbox,account,&self.processed);

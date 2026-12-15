@@ -4,7 +4,7 @@
 use crate::neural;
 use mailcraft_engine::Session;
 use mailcraft_model::{Id, Mailbox};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 // Every topic groups related tasks, not particular companies. Aliases also cover
 // existing user-created category names. A single mail can evidence several gaps.
@@ -158,6 +158,90 @@ const TOPICS: &[Topic] = &[
     ),
 ];
 const COLORS: [&str; 6] = ["#2F6FD0", "#1A9BA6", "#7E57C2", "#E07B1F", "#C24E9A", "#2E8B57"];
+const _: () = assert!(TOPICS.len() <= u64::BITS as usize);
+
+fn bit_for(index: usize) -> u64 {
+    u32::try_from(index).ok().and_then(|shift| 1u64.checked_shl(shift)).unwrap_or(0)
+}
+
+fn bit_index(bit: u64) -> Option<usize> {
+    if bit == 0 { None } else { usize::try_from(bit.trailing_zeros()).ok() }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TopicCoverage {
+    unique: usize,
+    shared: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Coverage {
+    selected: usize,
+    unique: usize,
+    overlap: usize,
+    unique_by_bit: [usize; 64],
+}
+
+impl Coverage {
+    const EMPTY: Self = Self { selected: 0, unique: 0, overlap: 0, unique_by_bit: [0; 64] };
+
+    fn for_topic(&self, item: &Suggestion) -> TopicCoverage {
+        let unique = bit_index(item.bit).and_then(|idx| self.unique_by_bit.get(idx)).copied().unwrap_or(0);
+        TopicCoverage { unique, shared: item.matches.saturating_sub(unique) }
+    }
+}
+
+// Each group represents messages that matched the same set of suggested topics.
+// With no selected match, any of those topics would add the message. With one,
+// only that selection contributes it uniquely. Two or more count once as overlap.
+fn compute_coverage(mask_counts: &[(u64, usize)], selected_mask: u64) -> Coverage {
+    let mut cov = Coverage { selected: usize::try_from(selected_mask.count_ones()).unwrap_or(0), ..Coverage::EMPTY };
+    for &(mask, count) in mask_counts {
+        let sel_hits = mask & selected_mask;
+        match sel_hits.count_ones() {
+            0 => {
+                let mut bits = mask;
+                while bits != 0 {
+                    if let Some(idx) = bit_index(bits)
+                        && let Some(slot) = cov.unique_by_bit.get_mut(idx)
+                    {
+                        *slot = slot.saturating_add(count);
+                    }
+                    bits &= bits.saturating_sub(1);
+                }
+            }
+            1 => {
+                cov.unique = cov.unique.saturating_add(count);
+                if let Some(idx) = bit_index(sel_hits)
+                    && let Some(slot) = cov.unique_by_bit.get_mut(idx)
+                {
+                    *slot = slot.saturating_add(count);
+                }
+            }
+            _ => {
+                cov.unique = cov.unique.saturating_add(count);
+                cov.overlap = cov.overlap.saturating_add(count);
+            }
+        }
+    }
+    cov
+}
+
+fn coverage_summary(scanned: usize, cov: &Coverage) -> String {
+    if scanned == 0 {
+        return "No eligible messages loaded.".into();
+    }
+    let pct = cov.unique.saturating_mul(100).saturating_add(scanned / 2) / scanned;
+    format!("{} of {} messages covered ({pct}%) · {} in multiple categories", cov.unique, scanned, cov.overlap)
+}
+
+fn topic_coverage_label(matches: usize, cov: TopicCoverage, selected: bool) -> String {
+    if selected {
+        format!("{matches} matches · {} unique · {} shared", cov.unique, cov.shared)
+    } else {
+        format!("{matches} matches · +{} unique · {} shared", cov.unique, cov.shared)
+    }
+}
 fn words(s: &str) -> String {
     let mut out = String::from(" ");
     for word in s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
@@ -176,6 +260,7 @@ struct Suggestion {
     name: String,
     hint: String,
     color: &'static str,
+    bit: u64,
     matches: usize,
     examples: Vec<Id>,
     selected: bool,
@@ -185,6 +270,9 @@ pub struct Wizard {
     opening: u64,
     scanned: usize,
     suggestions: Vec<Suggestion>,
+    mask_counts: Vec<(u64, usize)>,
+    cached_mask: u64,
+    cached_coverage: Coverage,
     review: bool,
     problem: String,
 }
@@ -205,6 +293,7 @@ impl Wizard {
                         name: name.into(),
                         hint: hint.into(),
                         color: COLORS[i % COLORS.len()],
+                        bit: 0,
                         matches: 0,
                         examples: Vec::new(),
                         selected: false,
@@ -213,9 +302,13 @@ impl Wizard {
                 ))
             })
             .collect();
-        let mut scanned = 0;
+        for (idx, (idea, _)) in gaps.iter_mut().enumerate() {
+            idea.bit = bit_for(idx);
+        }
+        let mut scanned = 0usize;
+        let mut raw_mask_counts: HashMap<u64, usize> = HashMap::new();
         for m in mb.messages.values().filter(|m| m.account == account && !excluded.matches(m)) {
-            scanned += 1;
+            scanned = scanned.saturating_add(1);
             let mut subject = words(&m.subject.chars().take(360).collect::<String>());
             let mut text = String::new();
             if !m.parts_sealed && !m.has_original() && !m.looks_protected() {
@@ -228,18 +321,67 @@ impl Wizard {
                     subject.push_str(&words(summary));
                 }
             }
+            let mut mask = 0u64;
             for (idea, terms) in &mut gaps {
                 if hits(&subject, terms) || hits(&text, terms) {
-                    idea.matches += 1;
+                    idea.matches = idea.matches.saturating_add(1);
                     if idea.examples.len() < 3 {
                         idea.examples.push(m.id);
                     }
+                    mask |= idea.bit;
                 }
+            }
+            if mask != 0 {
+                let entry = raw_mask_counts.entry(mask).or_insert(0);
+                *entry = entry.saturating_add(1);
             }
         }
         let mut suggestions: Vec<_> = gaps.into_iter().map(|(item, _)| item).filter(|item| item.matches >= 2).collect();
         suggestions.sort_by_key(|item| std::cmp::Reverse(item.matches));
-        Self { account, opening: s.openings(), scanned, suggestions, review: false, problem: String::new() }
+        let kept_mask = suggestions.iter().fold(0u64, |acc, item| acc | item.bit);
+        let mut collapsed: HashMap<u64, usize> = HashMap::new();
+        for (raw_mask, count) in raw_mask_counts {
+            let mask = raw_mask & kept_mask;
+            if mask != 0 {
+                let entry = collapsed.entry(mask).or_insert(0);
+                *entry = entry.saturating_add(count);
+            }
+        }
+        let mut mask_counts: Vec<(u64, usize)> = collapsed.into_iter().collect();
+        mask_counts.sort_unstable_by_key(|&(mask, _)| mask);
+        let cached_coverage = compute_coverage(&mask_counts, 0);
+        Self {
+            account,
+            opening: s.openings(),
+            scanned,
+            suggestions,
+            mask_counts,
+            cached_mask: 0,
+            cached_coverage,
+            review: false,
+            problem: String::new(),
+        }
+    }
+    fn selected_mask(&self) -> u64 {
+        self.suggestions.iter().filter(|item| item.selected).fold(0u64, |acc, item| acc | item.bit)
+    }
+    fn sync_coverage(&mut self) -> Coverage {
+        let mask = self.selected_mask();
+        if mask != self.cached_mask {
+            self.cached_coverage = compute_coverage(&self.mask_counts, mask);
+            self.cached_mask = mask;
+        }
+        self.cached_coverage
+    }
+    #[cfg(test)]
+    fn coverage(&self) -> Coverage {
+        let mask = self.selected_mask();
+        if mask == self.cached_mask { self.cached_coverage } else { compute_coverage(&self.mask_counts, mask) }
+    }
+    #[cfg(test)]
+    fn topic_coverage(&self, idx: usize) -> Option<TopicCoverage> {
+        let item = self.suggestions.get(idx)?;
+        Some(self.coverage().for_topic(item))
     }
     fn validate(&self, mb: &Mailbox) -> Result<(), String> {
         let mut seen = HashSet::new();
@@ -273,6 +415,7 @@ impl Wizard {
             item.selected = false;
             added += 1;
         }
+        self.sync_coverage();
         Ok(added)
     }
     /// Some(0) returns to Rules without changes.
@@ -288,13 +431,15 @@ impl Wizard {
             return Some(0);
         }
         ui.spacing_mut().item_spacing.y = 8.;
-        let count = self.suggestions.iter().filter(|i| i.selected).count();
+        let mut cov = self.sync_coverage();
         ui.strong(if self.review { "2 of 2   Review filing rules" } else { "1 of 2   Suggested categories" });
         if self.review {
             ui.label("Edit the category name and tell Jev what belongs there. Each rule uses a matching local folder. Existing messages stay where they are.");
+            ui.label(coverage_summary(self.scanned, &cov));
         } else {
             ui.label(format!("Loaded messages scanned  {}     Suggested categories  {}", self.scanned, self.suggestions.len()));
-            ui.weak("Based on subjects and text already in memory. No downloads or AI calls. Counts are estimates and can overlap.");
+            ui.label(coverage_summary(self.scanned, &cov));
+            ui.weak("Estimates use loaded text only. Shared matches also fit another selected category.");
         }
         ui.separator();
         if self.suggestions.is_empty() {
@@ -302,38 +447,55 @@ impl Wizard {
         }
         egui::ScrollArea::vertical().id_salt(("category-suggestions", self.review)).max_height(375.).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            for (idx, item) in self.suggestions.iter_mut().enumerate() {
+            for idx in 0..self.suggestions.len() {
+                let Some(item) = self.suggestions.get(idx) else {
+                    continue;
+                };
                 if self.review && !item.selected {
                     continue;
                 }
+                let topic_cov = cov.for_topic(item);
+                let mut changed = false;
                 ui.push_id(idx, |ui| {
-                    if self.review {
-                        ui.horizontal(|ui| {
-                            ui.label("Category");
-                            ui.add(egui::TextEdit::singleline(&mut item.name).char_limit(48).desired_width(222.));
-                        });
-                        ui.add(egui::TextEdit::singleline(&mut item.hint).char_limit(100).desired_width(f32::INFINITY));
-                        ui.weak(format!("Move to  ›  {}", item.name.trim()));
-                    } else {
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut item.selected, egui::RichText::new(&item.name).strong());
-                            ui.weak(format!("{} matches", item.matches));
-                        });
-                        ui.indent("topic", |ui| {
-                            ui.label(&item.hint);
-                            ui.collapsing("Examples", |ui| {
-                                for id in &item.examples {
-                                    if let Some(m) = s.mailbox.message(*id) {
-                                        ui.add(egui::Label::new(&m.subject).truncate());
-                                    }
-                                }
+                    if let Some(item) = self.suggestions.get_mut(idx) {
+                        if self.review {
+                            ui.horizontal(|ui| {
+                                ui.label("Category");
+                                ui.add(egui::TextEdit::singleline(&mut item.name).char_limit(48).desired_width(222.));
                             });
-                        });
+                            ui.add(egui::TextEdit::singleline(&mut item.hint).char_limit(100).desired_width(f32::INFINITY));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.weak(format!("Move to  ›  {}", item.name.trim()));
+                                ui.weak(format!("·  {}", topic_coverage_label(item.matches, topic_cov, true)));
+                            });
+                        } else {
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.checkbox(&mut item.selected, egui::RichText::new(&item.name).strong()).changed() {
+                                    changed = true;
+                                }
+                                ui.weak(topic_coverage_label(item.matches, topic_cov, item.selected));
+                            });
+                            ui.indent("topic", |ui| {
+                                ui.label(&item.hint);
+                                ui.collapsing("Examples", |ui| {
+                                    for id in &item.examples {
+                                        if let Some(m) = s.mailbox.message(*id).filter(|m| m.account == account && !excluded.matches(m)) {
+                                            ui.add(egui::Label::new(&m.subject).truncate());
+                                        }
+                                    }
+                                });
+                            });
+                        }
                     }
                     ui.separator();
                 });
+                if changed {
+                    cov = self.sync_coverage();
+                    ui.ctx().request_repaint();
+                }
             }
         });
+        let count = cov.selected;
         if !self.problem.is_empty() {
             ui.label(&self.problem);
         }
@@ -407,3 +569,6 @@ mod tests {
         assert!(s.mailbox.messages_in(f).all(|m| !m.read && m.unfetched));
     }
 }
+#[cfg(test)]
+#[path = "category_coverage_tests.rs"]
+mod category_coverage_tests;

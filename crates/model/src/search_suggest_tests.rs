@@ -145,8 +145,12 @@ fn after_is_and_has_what_they_take() {
     assert_eq!(offered("is:r"), ["read"]);
     assert_eq!(offered("-IS:Un"), ["unread"]);
     assert_eq!(first("is: fl").text, "is:flagged ");
-    assert_eq!(offered("has:"), ["attachment"]);
-    for q in ["from:", "from: ad", "to:", "subject: fr", "before:", "importance:", "body:x", "hasattachment:"] {
+    assert_eq!(offered("has:"), ["attachment", "summary"]);
+    assert_eq!(offered("has:s"), ["summary"]);
+    assert_eq!(offered("-HAS:Su"), ["summary"]);
+    assert_eq!(first("has: s").text, "has:summary ");
+    assert_eq!(first("-has:su").text, "-has:summary ");
+    for q in ["from:", "from: ad", "to:", "subject: fr", "before:", "importance:", "body:x", "hasattachment:", "hasattachment:s"] {
         assert!(offered(q).is_empty(), "{q}");
     }
 }
@@ -154,7 +158,7 @@ fn after_is_and_has_what_they_take() {
 /// What would leave the query as it is isn't offered: a value typed whole.
 #[test]
 fn what_is_typed_whole_is_not_offered_again() {
-    for q in ["is:unread", "is:read", "has:attachment", "category:\"Green category\"", "category:Grüße"] {
+    for q in ["is:unread", "is:read", "has:attachment", "has:summary", "-has:summary", "category:\"Green category\"", "category:Grüße"] {
         assert!(offered(q).is_empty(), "{q}");
     }
     // Typed whole but in other letters, it is offered as the category is written.

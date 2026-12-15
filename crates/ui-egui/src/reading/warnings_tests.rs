@@ -226,3 +226,36 @@ fn what_the_banner_shows_never_turns_round() {
     assert_eq!(super::warnings::short("lumen.\u{202e}elpmaxe"), "lumen.elpmaxe");
     assert_eq!(super::warnings::short("\u{2067}Maya\u{2069} \u{200f}Okafor\u{061c}"), "Maya Okafor");
 }
+
+#[test]
+fn reply_to_another_domain_shows_the_destination_once_even_without_other_warnings() {
+    let mut harness = window();
+    let plain = id(&harness, "Colleague");
+    harness.state_mut().session.mailbox.message_mut(plain).unwrap().reply_to = vec![
+        Address::new("Same", "someone@LUMEN.EXAMPLE."),
+        Address::new("Owner", "avery@lumen.example"),
+        Address::new("Someone", "desk@\u{202e}outside.example"),
+        Address::new("Again", "desk@outside.example"),
+    ];
+    open(&mut harness, "Colleague");
+    assert!(says(&harness, "Replies go to desk@outside.example"));
+    assert!(!says(&harness, "outside.example,"));
+    assert!(!says(&harness, "\u{202e}"));
+    assert!(!says(&harness, "This message may not be what it seems."));
+}
+
+#[test]
+fn a_reply_to_does_not_override_a_failed_check_or_flag_owners_and_same_domain_destinations() {
+    let mut harness = window();
+    let plain = id(&harness, "Plain");
+    harness.state_mut().session.mailbox.message_mut(plain).unwrap().reply_to =
+        vec![Address::new("Same", "person@HARBORWORKS.EXAMPLE."), Address::new("Owner", "avery@lumen.example")];
+    open(&mut harness, "Plain");
+    assert!(!says(&harness, "Replies go to"));
+    let failed = id(&harness, "Failed");
+    harness.state_mut().session.mailbox.message_mut(failed).unwrap().reply_to = vec![Address::new("", "billing@outside.example")];
+    open(&mut harness, "Failed");
+    assert!(says(&harness, "Replies go to billing@outside.example"));
+    assert!(says(&harness, "Failed check."));
+    assert!(says(&harness, "This message may not be what it seems."));
+}

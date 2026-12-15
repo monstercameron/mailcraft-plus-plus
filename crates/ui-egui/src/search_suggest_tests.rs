@@ -166,7 +166,7 @@ fn escape_closes_the_list_and_not_the_message_being_written() {
     h.state_mut().search_focus = true;
     h.run_steps(3);
     typed(&mut h, "has:");
-    assert_eq!(offered(&h), ["attachment"]);
+    assert_eq!(offered(&h), ["attachment", "summary"]);
     key(&mut h, egui::Key::Escape);
     assert!(h.state().session.compose.is_some(), "the message is still open");
     assert_eq!(search(&h), "has:");
@@ -342,7 +342,7 @@ fn a_held_key_is_one_press_on_the_list() {
     h.state_mut().search_focus = true;
     h.run_steps(3);
     typed(&mut h, "has:");
-    assert_eq!(offered(&h), ["attachment"]);
+    assert_eq!(offered(&h), ["attachment", "summary"]);
     held(&mut h, egui::Key::Escape);
     assert!(h.query_by_label("attachment").is_none(), "the list closed");
     assert_eq!(search(&h), "has:");

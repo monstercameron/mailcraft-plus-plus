@@ -7,6 +7,9 @@ services:
     secrets:
       - mail_key
     environment:
+      GMAIL_CLIENT_ID: ${GMAIL_CLIENT_ID:-}
+      GMAIL_CLIENT_SECRET: ${GMAIL_CLIENT_SECRET:-}
+      GMAIL_SENDER: ${GMAIL_SENDER:-}
       MAIL_RECEIVE_ONLY: ${MAIL_RECEIVE_ONLY:-0}
       MAIL_KEY_FILE: /run/secrets/mail_key
       MAIL_ORIGIN: ${MAIL_ORIGIN:-http://127.0.0.1:8772}

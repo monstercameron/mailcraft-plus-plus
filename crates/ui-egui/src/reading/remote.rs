@@ -80,6 +80,20 @@ const MAX_SPENT: usize = 200;
 const MAX_WAITING: usize = 4 * MAX_PER_MESSAGE;
 /// Most messages waiting to have their failed pictures tried again.
 const MAX_RETRIES: usize = 32;
+/// Most picture addresses inspected when building the "Which sites?" preview.
+pub(super) const MAX_PREVIEW_URLS: usize = MAX_PER_MESSAGE;
+/// Longest scheme-and-authority prefix of one picture address inspected for its host name:
+/// paths, query strings and fragments are never copied into the parser, so a long token neither
+/// hides the host nor allocates.
+const MAX_PREVIEW_ORIGIN_BYTES: usize = 2048;
+/// Most unique host names shown in the "Which sites?" preview.
+pub(super) const MAX_PREVIEW_HOSTS: usize = 10;
+/// Most characters shown for a single host name in the preview.
+pub(super) const MAX_PREVIEW_HOST_CHARS: usize = 80;
+/// Most messages whose "Which sites?" toggle state is kept in memory.
+pub(super) const MAX_SITES_OPEN: usize = 32;
+/// Most messages whose parsed "Which sites?" host preview is kept in memory.
+pub(super) const MAX_SITES_CACHE: usize = 16;
 
 /// Whether the pictures a message refers to on the web may be shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,6 +183,26 @@ pub struct Progress {
     pub left_out: usize,
 }
 
+/// What the "Which sites?" preview shows for a message's remote pictures, bounded for display
+/// and memory.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct SitesPreview {
+    /// Unique host names (lower-case ASCII, Punycode for IDN, IPv6 in brackets), in reading
+    /// order, capped at [`MAX_PREVIEW_HOSTS`] entries and [`MAX_PREVIEW_HOST_CHARS`] chars each.
+    pub(super) hosts: Vec<String>,
+    /// Additional unique valid host names past [`MAX_PREVIEW_HOSTS`] within the inspected
+    /// addresses.
+    pub(super) more: usize,
+    /// Inspected addresses that couldn't be read as a valid `http` or `https` host.
+    pub(super) unreadable: usize,
+    /// Whether the message had more remote picture addresses than were inspected.
+    pub(super) truncated_input: bool,
+}
+
+/// Cache key for a message's parsed remote picture hosts: message identity, remote list shape,
+/// and a hash of the bounded prefixes inspected.
+type SitesKey = (Mark, usize, usize, u64);
+
 /// The state of downloading pictures, for as long as the program runs.
 #[derive(Default)]
 pub struct RemotePictures {
@@ -198,6 +232,13 @@ pub struct RemotePictures {
     /// The addresses of the contacts that the switch for the contacts' mail trusts, as of the
     /// mailbox revision and number of contacts they were read at ([`from_contact`]).
     pub(super) contacts: std::cell::RefCell<Option<((u64, usize), HashSet<String>)>>,
+    /// Messages whose "Which sites?" preview is currently expanded, by message and place.
+    sites_open: VecDeque<(Mark, Place)>,
+    /// Cached parsed "Which sites?" previews for recently expanded messages.
+    sites_cache: VecDeque<(SitesKey, SitesPreview)>,
+    /// How many times `collect_sites` ran to fill `sites_cache`, for tests.
+    #[cfg(test)]
+    sites_parses: usize,
 }
 
 impl RemotePictures {
@@ -210,6 +251,7 @@ impl RemotePictures {
         self.leave_flying();
         self.waiting.clear();
         self.spent.clear();
+        self.sites_cache.clear();
         Pictures::of(ctx).lock().unwrap_or_else(|e| e.into_inner()).let_go();
     }
 
@@ -287,6 +329,66 @@ impl RemotePictures {
             flight.since -= ms;
         }
         self.busy.values_mut().for_each(|until| *until -= ms);
+    }
+
+    fn sites_open(&self, m: Mark, place: Place) -> bool {
+        self.sites_open.contains(&(m, place))
+    }
+
+    fn toggle_sites(&mut self, m: Mark, place: Place) {
+        if let Some(at) = self.sites_open.iter().position(|entry| *entry == (m, place)) {
+            self.sites_open.remove(at);
+        } else {
+            if self.sites_open.len() >= MAX_SITES_OPEN {
+                self.sites_open.pop_front();
+            }
+            self.sites_open.push_back((m, place));
+        }
+    }
+
+    fn sites_preview(&mut self, m: Mark, doc: &Doc) -> Option<&SitesPreview> {
+        let key = (m, doc.remote.len(), doc.remote_left_out, sites_fingerprint(m, &doc.remote, doc.remote_left_out));
+        let pos = match self.sites_cache.iter().position(|(k, _)| *k == key) {
+            Some(pos) => pos,
+            None => {
+                #[cfg(test)]
+                {
+                    self.sites_parses = self.sites_parses.saturating_add(1);
+                }
+                let preview = collect_sites(&doc.remote, doc.remote_left_out);
+                if self.sites_cache.len() >= MAX_SITES_CACHE {
+                    self.sites_cache.pop_front();
+                }
+                self.sites_cache.push_back((key, preview));
+                self.sites_cache.len().checked_sub(1)?
+            }
+        };
+        self.sites_cache.get(pos).map(|(_, preview)| preview)
+    }
+
+    #[cfg(test)]
+    pub(super) fn sites_parses(&self) -> usize {
+        self.sites_parses
+    }
+
+    #[cfg(test)]
+    pub(super) fn sites_cache_len(&self) -> usize {
+        self.sites_cache.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn sites_open_len(&self) -> usize {
+        self.sites_open.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn toggle_sites_for_test(&mut self, m: &Message, place: Place) {
+        self.toggle_sites(mark(m), place);
+    }
+
+    #[cfg(test)]
+    pub(super) fn cache_sites_for_test(&mut self, m: &Message, doc: &Doc) {
+        let _ = self.sites_preview(mark(m), doc);
     }
 }
 
@@ -632,6 +734,135 @@ pub(crate) fn notice(hue: Color32, t: &Tokens) -> egui::Frame {
     egui::Frame::NONE.fill(wash).stroke(Stroke::new(1.0, edge)).corner_radius(4.0).inner_margin(egui::Margin { left: 8, right: 8, top: 4, bottom: 4 })
 }
 
+/// The host name of one remote picture address, read locally through [`mailcraft_link::WebLink`]:
+/// lower-case ASCII (international labels as `xn--…`, IPv4 as dotted decimal, IPv6 in brackets),
+/// with no scheme, credentials, port, path, query parameters, fragment or tokens. `None` when the
+/// address isn't a valid `http` or `https` address within the bounds.
+pub(super) fn extract_host(url: &str) -> Option<String> {
+    let raw = url.trim();
+    if raw.is_empty() || raw.len() > mailcraft_link::MAX_LINK {
+        return None;
+    }
+    let (scheme, after_colon) = raw.split_once(':')?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let rest = after_colon.strip_prefix("//")?;
+    let prefix_len = scheme.len().checked_add(3)?;
+    let budget = MAX_PREVIEW_ORIGIN_BYTES.saturating_sub(prefix_len);
+    let authority_len = match rest.as_bytes().iter().take(budget).position(|&b| matches!(b, b'/' | b'?' | b'#')) {
+        Some(pos) => pos,
+        None if rest.len() <= budget => rest.len(),
+        None => return None,
+    };
+    let origin = raw.get(..prefix_len.checked_add(authority_len)?)?;
+    if origin.as_bytes().iter().any(u8::is_ascii_whitespace) {
+        return None;
+    }
+    let link = mailcraft_link::WebLink::parse(origin)?;
+    let host = link.host().trim_end_matches('.');
+    if host.is_empty() {
+        return None;
+    }
+    Some(host.to_string())
+}
+
+/// A host name cut to `max` characters, keeping its end (the domain) when it is longer.
+fn short_host(host: &str, max: usize) -> String {
+    let count = host.chars().count();
+    if count <= max {
+        return host.to_string();
+    }
+    if max <= 1 {
+        return "…".to_string();
+    }
+    let tail_len = max.saturating_sub(1).div_ceil(2);
+    let head_len = max.saturating_sub(1).saturating_sub(tail_len);
+    let head: String = host.chars().take(head_len).collect();
+    let tail: String = host.chars().skip(count.saturating_sub(tail_len)).collect();
+    format!("{head}…{tail}")
+}
+
+/// Deduplicated, bounded host preview for a message's `doc.remote` addresses, in reading order.
+pub(super) fn collect_sites(urls: &[Arc<str>], remote_left_out: usize) -> SitesPreview {
+    let mut preview = SitesPreview { truncated_input: remote_left_out > 0 || urls.len() > MAX_PREVIEW_URLS, ..SitesPreview::default() };
+    let mut seen: HashSet<String> = HashSet::new();
+    for url in urls.iter().take(MAX_PREVIEW_URLS) {
+        let Some(host) = extract_host(url) else {
+            preview.unreadable = preview.unreadable.saturating_add(1);
+            continue;
+        };
+        if seen.contains(&host) {
+            continue;
+        }
+        if preview.hosts.len() < MAX_PREVIEW_HOSTS {
+            preview.hosts.push(short_host(&host, MAX_PREVIEW_HOST_CHARS));
+        } else {
+            preview.more = preview.more.saturating_add(1);
+        }
+        seen.insert(host);
+    }
+    preview
+}
+
+fn sites_fingerprint(m: Mark, urls: &[Arc<str>], remote_left_out: usize) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    m.hash(&mut hasher);
+    urls.len().hash(&mut hasher);
+    remote_left_out.hash(&mut hasher);
+    for url in urls.iter().take(MAX_PREVIEW_URLS) {
+        let raw = url.trim();
+        raw.len().hash(&mut hasher);
+        let bytes = raw.as_bytes();
+        bytes.get(..bytes.len().min(MAX_PREVIEW_ORIGIN_BYTES)).unwrap_or(bytes).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// The expanded host list under the remote-pictures bar: plain text host names only, never
+/// links, paths, credentials, parameters, ports or tokens.
+fn show_sites_preview(ui: &mut Ui, preview: &SitesPreview, place: Place, t: &Tokens) {
+    egui::Frame::NONE.inner_margin(egui::Margin { left: 22, right: 0, top: 2, bottom: 0 }).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt(("picture-sites-scroll", place)).max_height(96.0).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
+                if preview.hosts.is_empty() {
+                    let none = tl!("No valid site names could be read from this message's picture addresses.");
+                    ui.add(egui::Label::new(egui::RichText::new(none).font(regular(11.5)).color(t.text_dim)).wrap());
+                    if preview.truncated_input {
+                        let extra = tl!("(more pictures were not checked)");
+                        ui.add(egui::Label::new(egui::RichText::new(extra).font(regular(11.5)).color(t.text_dim)).wrap());
+                    }
+                    return;
+                }
+                let intro = tl!("Pictures come from:");
+                ui.add(egui::Label::new(egui::RichText::new(intro).font(semibold(11.5)).color(t.text_dim)).wrap());
+                for (i, host) in preview.hosts.iter().enumerate() {
+                    if i > 0 {
+                        ui.add(egui::Label::new(egui::RichText::new("·").font(regular(11.5)).color(t.text_dim)).selectable(false));
+                    }
+                    ui.add(egui::Label::new(egui::RichText::new(host.as_str()).font(regular(11.5)).color(t.text)).wrap());
+                }
+                if preview.more > 0 {
+                    let extra = if preview.truncated_input {
+                        tln!(preview.more, "(and at least {n} more site)", "(and at least {n} more sites)")
+                    } else {
+                        tln!(preview.more, "(and {n} more site)", "(and {n} more sites)")
+                    };
+                    ui.add(egui::Label::new(egui::RichText::new(extra).font(regular(11.5)).color(t.text_dim)).wrap());
+                } else if preview.truncated_input {
+                    let extra = tl!("(more pictures were not checked)");
+                    ui.add(egui::Label::new(egui::RichText::new(extra).font(regular(11.5)).color(t.text_dim)).wrap());
+                }
+                if preview.unreadable > 0 {
+                    let bad = tln!(preview.unreadable, "({n} address couldn't be read)", "({n} addresses couldn't be read)");
+                    ui.add(egui::Label::new(egui::RichText::new(bad).font(regular(11.5)).color(t.text_dim)).wrap());
+                }
+            });
+        });
+    });
+}
+
 /// The bar above a message that has pictures on the web: that they are not shown and what the
 /// owner can do about it, how downloading them is going, or how many could not be had. One
 /// glance says which: a tinted strip the width of the header, a mark, a few words in bold, the
@@ -676,6 +907,10 @@ pub fn line(app: &mut MailApp, ui: &mut Ui, m: &Message, doc: &Doc, access: Acce
             n => (count(tl!("{n} pictures couldn't be downloaded."), n), tl!("Point at one to see why.").to_string(), true),
         },
     };
+    let can_preview_sites = matches!(access, Access::Blocked | Access::Unavailable);
+    let message_mark = can_preview_sites.then(|| mark(m));
+    let mut sites_open = message_mark.is_some_and(|mk| app.remote_pictures.sites_open(mk, place));
+    let mut toggle_sites = false;
     let hue = if trouble { t.orange } else { t.blue };
     notice(hue, t).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -688,6 +923,16 @@ pub fn line(app: &mut MailApp, ui: &mut Ui, m: &Message, doc: &Doc, access: Acce
             // What can be done about it: each a few words that stay together, on the next line
             // when this one is full.
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            if can_preview_sites {
+                let label = if sites_open { tl!("Hide sites") } else { tl!("Which sites?") };
+                let tip = tl!("Show the web site names this message's pictures come from, without downloading anything.");
+                let resp = ui
+                    .add(egui::Button::new(egui::RichText::new(label).font(semibold(11.5)).color(t.text)).small().frame(false))
+                    .on_hover_text(tip);
+                if resp.clicked() {
+                    toggle_sites = true;
+                }
+            }
             let action =
                 |ui: &mut Ui, label: String, tip: &str| ui.add(egui::Link::new(egui::RichText::new(label).font(semibold(11.5)))).on_hover_text(tip);
             // Nothing is offered for an opened message that can't be trusted not to leak, and the
@@ -784,6 +1029,16 @@ pub fn line(app: &mut MailApp, ui: &mut Ui, m: &Message, doc: &Doc, access: Acce
                 let _ = app.run("ui.alwaysDownloadPictures", json!({"domain": of_sender}));
             }
         });
+        if toggle_sites && let Some(mk) = message_mark {
+            app.remote_pictures.toggle_sites(mk, place);
+            sites_open = !sites_open;
+        }
+        if sites_open
+            && let Some(mk) = message_mark
+            && let Some(preview) = app.remote_pictures.sites_preview(mk, doc)
+        {
+            show_sites_preview(ui, preview, place, t);
+        }
     });
 }
 

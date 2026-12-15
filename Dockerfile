@@ -14,7 +14,7 @@ RUN set -eux; arch="$(uname -m)"; case "$arch" in \
 
 FROM tools AS web
 ENV CARGO_BUILD_JOBS=6 RAYON_NUM_THREADS=2 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_OPT_LEVEL=s MAILCRAFT_REPORT_URL=""
-COPY Cargo.toml Cargo.lock NOTICE LICENSE-MIT ./
+COPY Cargo.toml Cargo.lock NOTICE LICENSE-MIT VERSION ./
 COPY crates crates
 COPY assets assets
 COPY contributors contributors

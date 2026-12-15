@@ -1,10 +1,13 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! A rewrite is a suggestion until Apply types it over the reviewed range in the same composer.
+mod changes;
+
 use mailcraft_engine::cmd::encrypting::{Will, will_encrypt};
 use mailcraft_ui_egui::{
     MailApp,
     compose::{REWRITE_STYLES as TONES, take_rewrite},
+    theme::Tokens,
     widgets,
 };
 use serde_json::json;
@@ -139,6 +142,66 @@ pub(crate) struct Rewrite {
     cancel: Arc<AtomicBool>,
     note: Option<&'static str>,
     output: String,
+    show_changes: bool,
+    changes: Option<changes::Changes>,
+}
+
+fn diff_formats(tokens: &Tokens, font_id: egui::FontId) -> (egui::text::TextFormat, egui::text::TextFormat, egui::text::TextFormat) {
+    let (removed_bg, _) = tokens.notice(tokens.red);
+    let (added_bg, _) = tokens.notice(tokens.green);
+    let same = egui::text::TextFormat {
+        font_id: font_id.clone(),
+        color: tokens.text,
+        background: egui::Color32::TRANSPARENT,
+        ..egui::text::TextFormat::default()
+    };
+    let removed = egui::text::TextFormat {
+        font_id: font_id.clone(),
+        color: tokens.red,
+        background: removed_bg,
+        strikethrough: egui::Stroke::new(1.0, tokens.red),
+        ..egui::text::TextFormat::default()
+    };
+    let added = egui::text::TextFormat {
+        font_id,
+        color: tokens.green,
+        background: added_bg,
+        underline: egui::Stroke::new(1.0, tokens.green),
+        ..egui::text::TextFormat::default()
+    };
+    (same, removed, added)
+}
+
+fn changes_job(diff: &changes::Changes, tokens: &Tokens, font_id: egui::FontId) -> egui::text::LayoutJob {
+    let (same, removed, added) = diff_formats(tokens, font_id);
+    let mut job = egui::text::LayoutJob::default();
+    for part in &diff.parts {
+        let format = match part.kind {
+            changes::Kind::Same => same.clone(),
+            changes::Kind::Removed => removed.clone(),
+            changes::Kind::Added => added.clone(),
+        };
+        job.append(&part.text, 0.0, format);
+    }
+    job
+}
+
+fn changes_legend(ui: &mut egui::Ui, diff: &changes::Changes, tokens: &Tokens) {
+    if !diff.changed {
+        ui.weak("No changes from original.");
+        return;
+    }
+    let font_id = egui::TextStyle::Small.resolve(ui.style());
+    let (_, removed, added) = diff_formats(tokens, font_id.clone());
+    let dim = egui::text::TextFormat { font_id, color: tokens.text_dim, ..egui::text::TextFormat::default() };
+    let mut job = egui::text::LayoutJob::default();
+    job.append("Removed", 0.0, removed);
+    job.append(" · ", 0.0, dim.clone());
+    job.append("Added", 0.0, added);
+    if diff.fallback {
+        job.append(" · Large passage compared as one block.", 0.0, dim);
+    }
+    ui.add(egui::Label::new(job).wrap());
 }
 
 impl Rewrite {
@@ -169,7 +232,10 @@ impl Rewrite {
                 Ok(result) => {
                     self.pending = None;
                     match result {
-                        Ok(text) if !text.contains(['\0', '\u{fffc}']) && text.chars().count() <= LIMIT => self.output = text,
+                        Ok(text) if !text.contains(['\0', '\u{fffc}']) && text.chars().count() <= LIMIT => {
+                            self.output = text;
+                            self.changes = None;
+                        }
                         Ok(_) => self.note = Some("The suggestion was invalid or too long. Try a shorter passage."),
                         Err(why) => self.note = Some(why),
                     }
@@ -201,6 +267,8 @@ impl Rewrite {
                         for (i, tone) in TONES.iter().enumerate() {
                             if ui.selectable_value(&mut self.tone, i, *tone).changed() {
                                 self.output.clear();
+                                self.changes = None;
+                                self.show_changes = false;
                                 self.note = None;
                             }
                         }
@@ -223,6 +291,8 @@ impl Rewrite {
                             }
                             self.note = None;
                             self.output.clear();
+                            self.changes = None;
+                            self.show_changes = false;
                             self.cancel = Arc::default();
                             self.pending = Some(target.request(ctx, self.tone, self.cancel.clone()));
                         }
@@ -234,10 +304,26 @@ impl Rewrite {
                 });
                 if !self.output.is_empty() {
                     ui.separator();
-                    ui.strong("Suggested rewrite");
-                    ui.group(|ui| {
-                        ui.add(egui::Label::new(&self.output).wrap().selectable(true));
+                    ui.horizontal(|ui| {
+                        ui.strong("Suggested rewrite");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.checkbox(&mut self.show_changes, "Show changes");
+                        });
                     });
+                    if self.show_changes {
+                        let diff = self.changes.get_or_insert_with(|| changes::diff(&target.text, &self.output));
+                        let tokens = Tokens::get(ctx);
+                        let job = changes_job(diff, &tokens, egui::TextStyle::Body.resolve(ui.style()));
+                        ui.group(|ui| {
+                            // Copy the plain suggestion only. A selection across both runs would include removed words.
+                            ui.add(egui::Label::new(job).wrap().selectable(false));
+                        });
+                        changes_legend(ui, diff, &tokens);
+                    } else {
+                        ui.group(|ui| {
+                            ui.add(egui::Label::new(&self.output).wrap().selectable(true));
+                        });
+                    }
                     ui.horizontal_wrapped(|ui| {
                         if widgets::primary_button(ui, "Apply", true).clicked() {
                             match target.apply(app, &self.output) {

@@ -121,6 +121,9 @@ func protect(db *sql.DB, key []byte) (*storage, error) {
 	if _, err = tx.Exec(attachmentSchema); err != nil {
 		return nil, err
 	}
+	if _, err = tx.Exec(summaryCacheSchema); err != nil {
+		return nil, err
+	}
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}

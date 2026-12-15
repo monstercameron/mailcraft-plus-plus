@@ -247,3 +247,101 @@ proptest::proptest! {
         }
     }
 }
+
+/// `has:summary` and `-has:summary` filter locally by non-empty saved summaries (after trimming
+/// whitespace), without reading message bodies or treating excerpts as summaries.
+#[test]
+fn has_summary_matches_nonempty_saved_summaries_locally() {
+    let with_summary = |summary: Option<&str>| Message { list_summary: summary.map(str::to_string), ..msg() };
+    let none = with_summary(None);
+    let empty = with_summary(Some(""));
+    let spaces = with_summary(Some("  \t\r\n\u{00A0} "));
+    let excerpt_only = Message { list_excerpt: Some("Preview words only".into()), list_summary: None, ..msg() };
+    let plain = with_summary(Some("Decision due Friday."));
+    let padded = with_summary(Some(" \n Decision due Friday. \t "));
+
+    for q in ["has:summary", "HAS:SUMMARY", "has: summary", "has:\"summary\""] {
+        assert!(finds(q, &plain) && finds(q, &padded), "{q}");
+        assert!(!finds(q, &none) && !finds(q, &empty) && !finds(q, &spaces) && !finds(q, &excerpt_only), "{q}");
+        let parsed = Query::parse(q);
+        assert!(parsed.checks_summary() && parsed.is_local_only() && !parsed.reads_bodies(), "{q}");
+    }
+    for q in ["-has:summary", "-HAS:Summary", "-has: summary", "-has:\"summary\""] {
+        assert!(!finds(q, &plain) && !finds(q, &padded), "{q}");
+        assert!(finds(q, &none) && finds(q, &empty) && finds(q, &spaces) && finds(q, &excerpt_only), "{q}");
+        let parsed = Query::parse(q);
+        assert!(parsed.checks_summary() && parsed.is_local_only() && !parsed.reads_bodies(), "{q}");
+    }
+
+    // Combined with plain words and other filters.
+    let attached = Message { attachments: vec![crate::Attachment::new("estimate.xlsx", "application/octet-stream", vec![1])], ..plain.clone() };
+    assert!(finds("budget has:summary", &plain) && !finds("budget has:summary", &none) && !finds("invoice has:summary", &plain));
+    assert!(finds("budget -has:summary", &none) && !finds("budget -has:summary", &plain));
+    assert!(finds("from:ada@example.org -has:attachment has:summary", &plain));
+    assert!(finds("from:ada@example.org has:attachment has:summary", &attached));
+    assert!(!finds("has:summary -has:summary", &plain) && !finds("has:summary -has:summary", &none));
+
+    // Short-circuits before reading the body when `has:summary` fails.
+    let mut read_body = false;
+    let combined = Query::parse("engine has:summary");
+    assert_eq!(
+        combined.matches_within(
+            &none,
+            |_| 0,
+            |_| None,
+            || {
+                read_body = true;
+                Some(std::borrow::Cow::Borrowed("engine"))
+            }
+        ),
+        Some(false)
+    );
+    assert!(!read_body);
+
+    // Keyword spans and pills recognize `has:summary` and `-has:summary`, while `has:s` keeps its
+    // pill only while typing.
+    for q in ["has:summary", "-has:summary", "has: summary", "budget -has:summary"] {
+        assert_eq!(keyword_spans(q).len(), 1, "{q}");
+        assert_eq!(keyword_pills(q, None).len(), 1, "{q}");
+    }
+    assert_eq!(keyword_pills("has:s", Some(5)).len(), 1);
+    assert!(keyword_pills("has:s", None).is_empty());
+
+    // Quoted `"has:summary"` and `hasattachment:summary` stay plain text, not `HasSummary`.
+    let quoted_subject = Message { subject: "Notes on has:summary".into(), list_summary: None, ..Default::default() };
+    assert!(finds("\"has:summary\"", &quoted_subject) && !finds("\"has:summary\"", &plain));
+    assert!(!Query::parse("\"has:summary\"").checks_summary() && !Query::parse("\"has:summary\"").is_local_only());
+    for plain_text in ["has:summaries", "has:sum", "hasattachment:summary", "hasattachments:summary"] {
+        assert!(!Query::parse(plain_text).checks_summary() && !Query::parse(plain_text).is_local_only(), "{plain_text}");
+        assert!(keyword_spans(plain_text).is_empty(), "{plain_text}");
+    }
+}
+
+/// Any query containing `has:summary` or `-has:summary` stays entirely local: nothing goes to a
+/// server, even when combined with plain words, addresses, attachments, or dates.
+#[test]
+fn has_summary_never_splits_terms_for_a_server() {
+    let zone = mailcraft_time::Zone::named("America/New_York").unwrap();
+    let many_words = format!("{} has:summary", "word ".repeat(20));
+    for q in [
+        "has:summary",
+        "-has:summary",
+        "budget has:summary",
+        "budget -has:summary",
+        "from:ada@example.org subject:\"q4 plan\" has:attachment has:summary",
+        "received:2026-10-12 has:summary",
+        "received:today -has:summary",
+        many_words.as_str(),
+    ] {
+        let parsed = Query::parse(q);
+        assert!(parsed.is_local_only(), "{q}");
+        let split = parsed.for_server();
+        assert!(split.terms.is_empty(), "{q}: {:?}", split.terms);
+        assert_eq!(split.local, parsed, "{q}");
+        assert_eq!(parsed.received_period(zone), None, "{q}");
+    }
+    // Unrelated queries still split for a server as before.
+    assert!(!Query::parse("budget").for_server().terms.is_empty());
+    assert!(!Query::parse("budget has:attachment").for_server().terms.is_empty());
+    assert!(!Query::parse("\"has:summary\"").for_server().terms.is_empty());
+}

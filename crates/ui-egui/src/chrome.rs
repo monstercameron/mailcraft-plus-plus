@@ -396,6 +396,7 @@ pub fn title_bar(app: &mut MailApp, ui: &mut Ui) {
                     icons::paint(ui.painter(), Rect::from_center_size(rect.center(), vec2(16., 16.)), "lock", t.icon, t.accent);
                     lock.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Lock Personal Mail"));
                     if lock.on_hover_text("Lock Personal Mail").clicked() {
+                        crate::mail_view::summary_hover::reset(ui.ctx());
                         ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("personal-lock"), true));
                     }
                 }
@@ -441,6 +442,16 @@ pub(crate) const STATUS_TEXT: f32 = 12.0;
 const SYNC_BAR: egui::Vec2 = egui::Vec2::new(120.0, 6.0);
 /// The most of the bar's width a message at its left takes, so the right side keeps room.
 const STATUS_MSG_SHARE: f32 = 0.45;
+/// The Personal Mail release number, read from the repository root's `VERSION` at compile time.
+#[cfg(target_arch = "wasm32")]
+const PERSONAL_MAIL_VERSION: &str = include_str!("../../../VERSION");
+
+/// The browser status bar's version label (`vX.Y.Z`), or `None` if `VERSION` is blank.
+#[cfg(target_arch = "wasm32")]
+fn personal_mail_version() -> Option<String> {
+    let version = PERSONAL_MAIL_VERSION.trim().trim_start_matches('v');
+    (!version.is_empty()).then(|| format!("v{version}"))
+}
 
 /// What the status bar says of Send/Receive.
 #[derive(Clone, Debug, PartialEq)]
@@ -745,6 +756,13 @@ pub fn status_bar(app: &mut MailApp, ui: &mut Ui) {
                                     if link.clicked() {
                                         ctx.open_url(egui::OpenUrl::new_tab("https://platform.openai.com/settings/organization/billing/overview"));
                                     }
+                                }
+                            }
+                            if let Some(version) = personal_mail_version() {
+                                let width = text_width(ui.painter(), &version, &regular(STATUS_TEXT), 0.0, t.text_dim);
+                                if ui.available_width() >= width + 18.0 {
+                                    ui.add_space(8.0);
+                                    st(ui, &version, t.text_dim).on_hover_text(format!("Personal Mail {version}"));
                                 }
                             }
                         }

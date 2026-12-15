@@ -17,6 +17,10 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod changes;
+mod gmail_trash;
+#[cfg(test)]
+mod gmail_trash_tests;
+mod history_plan;
 mod jmap_rules;
 #[cfg(test)]
 mod jmap_rules_tests;
@@ -26,6 +30,9 @@ mod keep_tests;
 mod page;
 #[cfg(test)]
 mod page_tests;
+mod translation;
+#[cfg(test)]
+mod translation_tests;
 
 #[cfg(target_arch = "wasm32")]
 mod assistant;

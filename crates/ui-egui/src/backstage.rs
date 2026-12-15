@@ -1178,6 +1178,11 @@ fn options(app: &mut MailApp, ui: &mut Ui, t: &Tokens) {
             });
         });
     });
+    let summary_hover = ui.checkbox(&mut app.ui.summary_hover, tl!("Show full summaries when hovering over messages"));
+    app.hit.add("optionSummaryHover", 0, summary_hover.rect);
+    if summary_hover.changed() && !app.ui.summary_hover {
+        crate::mail_view::summary_hover::reset(ui.ctx());
+    }
     let mut quote = prefs.quote_on_reply;
     if ui.checkbox(&mut quote, tl!("Include the original message when replying")).changed() {
         set(app, json!({"quoteOnReply": quote}));

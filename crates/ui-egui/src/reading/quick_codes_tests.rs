@@ -64,3 +64,27 @@ fn sharing_guard_checks_quoted_text_and_fails_closed_on_oversize() {
     assert!(scan("", &format!("{} OTP: 123456798143", "a".repeat(LIMIT - 11)), false).is_empty());
     assert!(!contains_code("Your order 930112 ships Thursday."));
 }
+
+#[test]
+fn verification_age_tracks_display_boundaries() {
+    for (elapsed, label, delay) in [
+        (0, "Just now", 60),
+        (59, "Just now", 1),
+        (60, "1 minute ago", 60),
+        (3599, "59 minutes ago", 1),
+        (3600, "1 hour ago", 3600),
+        (86399, "23 hours ago", 1),
+        (86400, "1 day ago", 86400),
+        (172801, "2 days ago", 86399),
+    ] {
+        assert_eq!(verification_age(Kind::Verification, 1000, 1000 + elapsed), Some((label.to_string(), delay)));
+    }
+}
+
+#[test]
+fn product_and_unknown_dates_never_get_verification_age() {
+    assert_eq!(verification_age(Kind::Product, 10, 20), None);
+    for received in [i64::MIN, -1, 0, 21, i64::MAX] {
+        assert_eq!(verification_age(Kind::Verification, received, 20), None);
+    }
+}

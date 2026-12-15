@@ -272,6 +272,21 @@ pub(super) fn forget(ctx: &egui::Context) {
     ctx.data_mut(|d| d.remove::<Preview>(cache_key()));
 }
 
+// Age is based on the message, never a claim about a code's validity.
+fn verification_age(kind: Kind, received: i64, now: i64) -> Option<(String, u64)> {
+    if kind != Kind::Verification || received <= 0 || received > now {
+        return None;
+    }
+    let age = now.abs_diff(received);
+    let (label, step) = match age {
+        0..60 => (tl!("Just now").to_owned(), 60),
+        60..3600 => (tln!(age / 60, "{n} minute ago", "{n} minutes ago"), 60),
+        3600..86400 => (tln!(age / 3600, "{n} hour ago", "{n} hours ago"), 3600),
+        _ => (tln!(age / 86400, "{n} day ago", "{n} days ago"), 86400),
+    };
+    Some((label, step - age % step))
+}
+
 pub(super) fn show(app: &mut MailApp, ui: &mut egui::Ui, m: &Arc<Message>, place: Place, width: f32) {
     if m.unfetched || app.session.mailbox.in_junk(m.folder) {
         return;
@@ -306,6 +321,10 @@ pub(super) fn show(app: &mut MailApp, ui: &mut egui::Ui, m: &Arc<Message>, place
                     ui.data_mut(|d| d.insert_temp(id, now + 1600.));
                     ui.ctx().request_repaint();
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(1650));
+                }
+                if let Some((age, delay)) = verification_age(*kind, m.received, (now / 1000.) as i64) {
+                    ui.label(egui::RichText::new(age).font(regular(12.)).color(t.accent_soft_text));
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs(delay));
                 }
             });
         }

@@ -229,6 +229,14 @@ func (s *storage) serve(w http.ResponseWriter, r *http.Request, key string) {
 		if saved != nil {
 			w.Header().Set("X-Inbox-Total", strconv.Itoa(saved.total))
 			newRev = saved.tag
+			if len(saved.rescan) > 0 && r.Header.Get("X-Mail-Rescan") == "1" {
+				w.Header().Set("ETag", newRev)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(saved.rescan)
+				saved.rescan = nil
+				return
+			}
+			saved.rescan = nil
 		}
 	}
 	w.Header().Set("ETag", newRev)

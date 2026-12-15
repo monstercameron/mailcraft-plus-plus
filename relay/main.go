@@ -34,6 +34,9 @@ type endpoint struct {
 type relay struct {
 	store        *storage
 	gmail        gmailSync
+	gmailSend    *gmailSender
+	consent      gmailConsentState
+	summaries    summaryFlight
 	origin       string
 	verifier     *passwordVerifier
 	owners       ownerSessions
@@ -123,6 +126,10 @@ func (s *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		deny()
 		return
 	}
+	if r.URL.Path == "/gmail/connect" || r.URL.Path == "/gmail/callback" {
+		s.gmailConsent(w, r)
+		return
+	}
 	if r.URL.Path == "/health" && r.Method == "GET" {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -186,6 +193,13 @@ func (s *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if s.receiveOnly {
 			h.Set("X-Mail-Receive-Only", "1")
 		}
+		if s.gmailSendConfigured() {
+			h.Set("X-Mail-Gmail-API", "1")
+		}
+		if key == "gmail-send" {
+			s.serveGmailSend(w, r)
+			return
+		}
 		if strings.HasPrefix(key, "gmail-") {
 			s.gmailAPI(w, r, key)
 			return
@@ -215,7 +229,7 @@ func (s *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Busy", 429)
 			return
 		}
-		if (r.URL.Path == "/tunnel/jev" || r.URL.Path == "/tunnel/llm" || r.URL.Path == "/tunnel/identity") && s.store != nil && !s.store.preferencesCurrent(r.Context(), r.Header.Get("X-Mail-Preferences")) {
+		if (r.URL.Path == "/tunnel/jev" || r.URL.Path == "/tunnel/llm" || r.URL.Path == "/tunnel/summary-cache" || r.URL.Path == "/tunnel/identity") && s.store != nil && !s.store.preferencesCurrent(r.Context(), r.Header.Get("X-Mail-Preferences")) {
 			http.Error(w, "Settings changed. Open the latest settings before using AI.", http.StatusConflict)
 			return
 		}
@@ -230,6 +244,8 @@ func (s *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.pipe(w, r, "smtp", s.smtp)
 		case "/tunnel/identity":
 			s.identity(w, r)
+		case "/tunnel/summary-cache":
+			s.summaryCacheLookup(w, r)
 		case "/tunnel/llm":
 			s.model(w, r, s.llm)
 		case "/tunnel/jev":
@@ -334,7 +350,8 @@ func (s *relay) model(w http.ResponseWriter, r *http.Request, e endpoint) {
 		w.WriteHeader(405)
 		return
 	}
-	if e.address == "" {
+	isMailModel := r.URL.Path == "/tunnel/llm"
+	if !isMailModel && e.address == "" {
 		http.Error(w, "Provider not configured", 503)
 		return
 	}
@@ -347,14 +364,21 @@ func (s *relay) model(w http.ResponseWriter, r *http.Request, e endpoint) {
 		w.WriteHeader(413)
 		return
 	}
-	isMailModel := r.URL.Path == "/tunnel/llm"
 	if isMailModel {
-		var status int
-		b, status = s.mailModelRequest(b)
+		prep, status := s.prepareMailModelRequest(b)
 		if status != 0 {
 			w.WriteHeader(status)
 			return
 		}
+		if prep.cacheKey != "" {
+			s.serveCachedSummary(w, r, e, prep.payload, prep.cacheKey, prep.summaryBounds)
+			return
+		}
+		if e.address == "" {
+			http.Error(w, "Provider not configured", 503)
+			return
+		}
+		b = prep.payload
 	}
 	req, err := http.NewRequestWithContext(r.Context(), "POST", e.address, bytes.NewReader(b))
 	if err != nil {
@@ -456,6 +480,9 @@ func run() error {
 	defer s.gmail.stop()
 	err = s.configureMailModel()
 	if err != nil {
+		return err
+	}
+	if err = s.configureGmailSend(); err != nil {
 		return err
 	}
 	if key := os.Getenv("TYPESAFE_API_KEY"); key != "" {

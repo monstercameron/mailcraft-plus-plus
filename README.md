@@ -4,7 +4,7 @@
 
 We built **Personal Mail** on [MailCraft](https://github.com/UCSLabs/mailcraft). It's a self-hosted web app for one Gmail account. **TypeSafe Jev** sorts incoming mail using categories you define. **GPT-6 Luna** writes two-line summaries, helps with replies and gives questionable junk a second look. You can use the inbox with both switched off.
 
-[Run it locally](#try-it-locally) · [See what changed](#what-we-changed-in-mailcraft) · [Check what goes to each model](#what-leaves-the-server) · [Deploy with Docker](#deploy-on-your-own-host) · [Version 0.2.0](VERSION)
+[Run it locally](#try-it-locally) · [See what changed](#what-we-changed-in-mailcraft) · [Check what goes to each model](#what-leaves-the-server) · [Deploy with Docker](#deploy-on-your-own-host) · [Version 0.4.0](VERSION)
 
 ## See the deadline before you open the email
 
@@ -17,6 +17,10 @@ Switch the message list from **Preview** to **Summary**. Here's what the same tw
 
 Luna works on visible rows, two at a time. Scrolling past a message leaves it unread. Open it and the saved **Summary** sits above the original text, even if you switch the list back to Preview. Replies and forwards leave the summary out.
 
+Hover for half a second to read the full summary. You can turn this off under **File → Options → Mail**. **Copy summary** copies just the note. Collapse it to give the original message more space. An encrypted server cache serves repeat views across devices and combines simultaneous requests for the same summary.
+
+Search for `has:summary` or `-has:summary` to see which loaded messages already have a summary. These searches pause automatic previews so the results stay put and browsing costs no credits.
+
 ## Tell Jev what belongs together
 
 An airline can send you a booking, a receipt and a weekend sale from the same address. A sender rule puts all three in the same folder. In **Home → Neural Mail Filter → New category**, you can describe the difference.
@@ -28,9 +32,15 @@ An airline can send you a booking, a receipt and a weekend sale from the same ad
 
 In a live Jev check with two invented emails, a confirmed booking scored **96%** for Travel. A fare promotion scored **10%**. Those two scores illustrate the rule. Accuracy depends on your mail and guidance.
 
-Jev scores each saved category independently. A paid flight booking can earn both **Travel** and **Receipts**. Every category at 75% or above applies, and the first matching MailCraft rule chooses the folder. **Edit** refines future decisions. Existing mail stays put.
+Jev scores each saved category independently. A paid flight booking can earn both **Travel** and **Receipts**. Every category at 75% or above applies, and the first matching MailCraft rule chooses the folder. Edit a category or delete a filing rule and MailCraft schedules a recheck of the messages it affected. You have a minute to finish editing or recreate a category. Another change resets that timer. The recheck uses the newest rules and preserves unrelated tags.
 
-**Suggest categories** looks for recurring topics missing from your rules. It scans only the current page and local folders already in memory, using a built-in English topic list. Review the matching examples, edit the suggestions and save the ones you want. Jev uses those rules on its next pass.
+**Suggest categories** looks for recurring topics missing from your rules. It scans only the current page and local folders already in memory, using a built-in English topic list. Review the matching examples, edit the suggestions and save the ones you want. The wizard shows how many messages each suggestion adds and how many overlap.
+
+### Go back a week, or start over
+
+Open **Home → Neural Mail Filter → Filter older Gmail**. Choose **7 days** to try the rules on recent Inbox mail. MailCraft counts eligible messages before you spend credits. The browser works in batches while the Go relay fills missing bodies. Incoming mail takes priority. Pause and resume from the same panel.
+
+**Resync All** has a separate confirmation. It rechecks the entire mirrored Gmail Inbox and previously filed messages in local custom folders and Archive. Review the estimate before starting. Both operations use Jev credits. Keep the editing tab open for processing. Neither operation moves mail in Gmail.
 
 **Gmail keeps the originals.** Filing changes your view in Personal Mail. Jev can't create Gmail labels, archive the original or delete mail.
 
@@ -59,7 +69,22 @@ Highlight a sentence in a draft and right-click **Rewrite → Shorten**.
 > **Selected** · I was wondering if you might be able to take a look at the attached proposal and get back to me with your thoughts by Friday.<br>
 > **Suggested** · Could you review the attached proposal by Friday?
 
-Choose **Polish**, **Shorten**, **Professional** or **Friendly**. Review the suggestion, then **Apply** or keep the original. **Ctrl+Z** undoes the change. For a new response, open **Home → Assistant → Draft reply** and edit the text you want to share before asking Luna. You decide what gets sent.
+Choose **Polish**, **Shorten**, **Professional** or **Friendly**. Review the suggestion, then **Apply** or keep the original. **Ctrl+Z** undoes the change. For a new response, open **Home → Assistant → Draft reply** and edit the text you want to share before asking Luna. Use **Hide email addresses** to redact common addresses locally. Review the result before sending it to the model, especially if the email contains names or account details. **Show changes** highlights additions and strikes through removed words in a draft rewrite.
+
+## Small things that save a trip out of the inbox
+
+- A verification code shows its approximate age. A code from yesterday and one from a minute ago can look identical.
+- Suggested appointments flag possible conflicts with your visible calendars before you save an event.
+- A warning shows when replies would go to a different domain. For blocked images, **Which sites?** shows the hosts without contacting them.
+- Search or sort the selected message’s server attachments by name or size and check the combined size before downloading anything.
+
+## Read in English and reply in the same thread
+
+Open a message in another language. MailCraft detects the language locally. Choose **Translate to English** to send a bounded excerpt to the configured model. Toggle the original back on to check names and wording. Replies and forwards use the original message.
+
+**Reply** and **Reply All** use the existing editor. On a host without SMTP, [connect Gmail sending over HTTPS](PERSONAL-MAIL.md#gmail-sending-over-https) with a send-only Google permission. **Move to Gmail Trash** asks before moving a single Inbox message. Ordinary **Delete** is local. Neither Jev nor a category rescan moves mail to Gmail Trash.
+
+[Privacy policy](PERSONAL-MAIL-PRIVACY.md)
 
 ## What we changed in MailCraft
 
@@ -115,16 +140,16 @@ You need Linux with rootful Docker Engine, Compose, OpenSSL and permission to us
 
 Open the [sample inbox](http://127.0.0.1:8772/?sample) first. You can explore the interface using invented messages without entering an account or provider key. The default port accepts local connections without a password. Use it only on a trusted machine.
 
-For your own mail, open [Personal Mail](http://127.0.0.1:8772/), choose **Connect Gmail**, enter your primary address and a [Google app password](https://support.google.com/accounts/answer/185833), then choose **Sync Inbox**. The app password stays in process memory. A server restart requires a new sign-in. The web build does not support Google OAuth yet.
+For your own mail, open [Personal Mail](http://127.0.0.1:8772/), choose **Connect Gmail**, enter your primary address and a [Google app password](https://myaccount.google.com/apppasswords), then choose **Sync Inbox**. The app password stays in process memory. A server restart requires a new sign-in. The status bar shows the running version.
 
 **On subsequent starts**, run `docker compose up -d`. Back up the data volume and its key separately. Replacing the key makes the existing database unreadable.
 
 ## Deploy on your own host
 
-1. Check outbound access to Gmail IMAP on port 993 and SMTP on 465. If the host blocks SMTP, set `MAIL_RECEIVE_ONLY=1` in `.env` before starting the service. This skips the SMTP sign-in check, displays a receive-only status and rejects outgoing sends.
+1. Check outbound access to Gmail IMAP on port 993 and SMTP on 465. If the host blocks SMTP, set `MAIL_RECEIVE_ONLY=1` in `.env` before starting the service. This disables SMTP. Until you authorize Gmail HTTPS sending, messages remain in Outbox.
 2. Set `MAIL_ORIGIN` to your exact HTTPS origin. For Linux, use [a mounted password verifier and SSH recovery](PERSONAL-MAIL.md#recovering-a-forgotten-owner-password). Alternatively set `RELAY_PASSWORD` to a unique random value of at least 24 characters.
 3. Keep port 8772 on loopback. Put a reverse proxy in front of it, preserve the Host header and support WebSocket upgrades. Follow the [HTTPS and storage guide](PERSONAL-MAIL.md#private-https-site) before making it reachable.
-4. Use the source build above or, once published, a versioned GitHub Container Registry image. For release `v0.2.0` the image name is `ghcr.io/monstercameron/mailcraft-plus-plus:0.2.0`. Verify the image digest before deploying.
+4. Use the source build above or, once published, a versioned GitHub Container Registry image. For release `v0.4.0` the image name is `ghcr.io/monstercameron/mailcraft-plus-plus:0.4.0`. Verify the image digest before deploying.
 
 ## Build on it
 

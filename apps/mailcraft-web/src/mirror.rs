@@ -252,6 +252,12 @@ impl Monitor {
     pub fn take_wakeup(&mut self) -> bool {
         std::mem::take(&mut self.wake_filter)
     }
+    pub fn force_refresh(&mut self) {
+        self.seen = None;
+        self.comparison_due = 0.;
+        self.next = 0.;
+        self.comparison_failed = false;
+    }
     fn events(&mut self, ctx: &egui::Context, now: f64) {
         if self.feed.is_none() && now >= self.reconnect {
             self.feed = crate::cache_events::Feed::open(ctx, now);

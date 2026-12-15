@@ -13,7 +13,8 @@
 //!   `low`, as clauses joined by `AND` in one value in double quotes, a phrase's own quotes
 //!   written `\"` inside it (the syntax of "Use the $search query parameter"). What it doesn't
 //!   understand (`-` in front of a term, `is:`, `category:`, dates, `importance:normal`) is
-//!   checked by the engine against what comes back.
+//!   checked by the engine against what comes back. Queries containing a local-only predicate
+//!   (`has:summary` or `-has:summary`) are never sent to Graph, even alongside other terms.
 //! - **What is asked for.** `$select` the message list's fields ([`FIELDS`]), 50 to a page
 //!   (`$top`), and nothing else: the reference shows neither `$filter` nor `$orderby` beside
 //!   `$search` on messages, and `ConsistencyLevel` is for directory objects. The server sorts the
@@ -59,6 +60,10 @@ pub fn search_messages(token: &str, request: &GraphSearchRequest) -> GraphSearch
 /// [`search_messages`] at `base`, through `gate`, asking again as `retry` says.
 pub(crate) fn search_messages_with(base: &str, token: &str, request: &GraphSearchRequest, gate: Arc<Gate>, retry: Retry) -> GraphSearchResult {
     let mut out = GraphSearchResult { account: request.account, email: request.email.clone(), ticket: request.ticket, ..Default::default() };
+    if Query::parse(&request.query).is_local_only() {
+        out.errors.push("Nothing of this search can be asked of Microsoft's server.".into());
+        return out;
+    }
     let shared = request.shared.then_some(request.email.as_str());
     let graph = match Graph::for_mail(base, token, gate, Priority::Owner, retry).and_then(|graph| graph.of_shared(shared)) {
         Ok(graph) => graph,

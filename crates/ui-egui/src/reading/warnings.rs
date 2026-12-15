@@ -154,6 +154,48 @@ fn reopen(ui: &Ui, id: u64, open: bool) {
     ui.data_mut(|d| d.insert_temp(egui::Id::unique(("senderWarningsOpen", id)), open));
 }
 
+/// Report a reply destination outside the sender's domain, including when the
+/// message has no engine warnings. Keep the address (never its display name).
+/// Like Reply, leave out the owner's addresses. Only inspect bounded fields.
+fn other_replies(app: &MailApp, m: &Message) -> Option<String> {
+    use mailcraft_model::FolderKind;
+    use mailcraft_model::sender_warnings::sender_domain;
+    let mailbox = &app.session.mailbox;
+    if m.reply_to.is_empty()
+        || m.from.email.len() > 1024
+        || mailbox.folder(m.folder).is_some_and(|f| matches!(f.kind, FolderKind::Sent | FolderKind::Drafts | FolderKind::Outbox))
+    {
+        return None;
+    }
+    let clean = |s: &str| s.trim().chars().filter(|c| !c.is_control() && !is_bidi_control(*c)).collect::<String>();
+    let domain = sender_domain(&clean(&m.from.email))?;
+    let mut shown: Vec<String> = Vec::new();
+    for reply in m.reply_to.iter().take(2000) {
+        if reply.email.len() > 1024 || mailbox.is_owners(&reply.email) {
+            continue;
+        }
+        let email = clean(&reply.email);
+        if sender_domain(&email).is_none_or(|d| d == domain) || shown.iter().any(|seen| seen.eq_ignore_ascii_case(&email)) {
+            continue;
+        }
+        if shown.len() == 3 {
+            shown.push("\u{2026}".to_owned());
+            break;
+        }
+        shown.push(email);
+    }
+    if shown.is_empty() {
+        return None;
+    }
+    for email in &mut shown {
+        if email.chars().count() > SHOWN {
+            let tail = email.chars().rev().take(SHOWN - 1).collect::<String>();
+            *email = std::iter::once('\u{2026}').chain(tail.chars().rev()).collect();
+        }
+    }
+    Some(crate::i18n::fmt(tl!("Replies go to {addresses}"), &[("addresses", &shown.join(", "))]))
+}
+
 /// The banner above `m` when it has a warning or a caution: one line for each reason, the first
 /// link that goes somewhere else standing for the rest, and External folded in as a line of its
 /// own. Nothing for a message that has none, or only the External tag.
@@ -164,7 +206,26 @@ fn reopen(ui: &Ui, id: u64, open: bool) {
 /// the whole banner back.
 pub(super) fn banner(app: &mut MailApp, ui: &mut Ui, m: &Message, place: Place, t: &Tokens) {
     let warnings = app.session.sender_warnings(m, true);
-    let Some(level) = banner_level(&warnings) else { return };
+    let replies = other_replies(app, m);
+    // A routing detail is independent of engine warnings and their dismissal.
+    // Use the same notice style, without a cross that could not dismiss it.
+    let route = |ui: &mut Ui| {
+        if let Some(text) = replies.as_deref() {
+            ui.add(egui::Label::new(egui::RichText::new(text).font(semibold(11.5)).color(t.text)).wrap());
+        }
+    };
+    let route_alone = |ui: &mut Ui| {
+        if replies.is_some() {
+            notice(t.orange, t).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                route(ui);
+            });
+        }
+    };
+    let Some(level) = banner_level(&warnings) else {
+        route_alone(ui);
+        return;
+    };
     let (hue, lead) = match level {
         Level::Warning => (t.red, tl!("This message may not be what it seems.")),
         _ => (t.orange, tl!("Be careful with this message.")),
@@ -172,10 +233,12 @@ pub(super) fn banner(app: &mut MailApp, ui: &mut Ui, m: &Message, place: Place, 
     let dismissed = mailcraft_model::sender_warnings::dismissed(&warnings, &m.warnings_dismissed);
     let open = reopened(ui, m.id);
     if dismissed && level != Level::Warning {
+        route_alone(ui);
         return;
     }
     if dismissed && !open {
         slim(app, ui, m, place, hue, lead, t);
+        route_alone(ui);
         return;
     }
     let links = warnings.iter().filter(|w| matches!(w, Warning::LinkMismatch { .. })).count();
@@ -197,6 +260,7 @@ pub(super) fn banner(app: &mut MailApp, ui: &mut Ui, m: &Message, place: Place, 
                 close = close_button(ui, label, tip, t);
             });
         });
+        route(ui);
         for w in warnings.iter() {
             if matches!(w, Warning::LinkMismatch { .. }) {
                 if link_said {

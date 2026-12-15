@@ -235,6 +235,20 @@ fn refusals_are_said_in_the_words_a_run_has_and_the_query_is_in_none_of_them() {
     let before = server.state().requests.len();
     let nothing = ask(&server.url(), &request("owner@example.org", false, "", "is:unread"));
     assert!(!nothing.errors.is_empty() && server.state().requests.len() == before);
+    // Local-only `has:summary` / `-has:summary`: nothing sent even with plain words, received
+    // bounds, or a next link.
+    for q in ["has:summary", "-has:summary", "budget has:summary", "budget -has:summary", "from:ada@example.org has:attachment has:summary"] {
+        assert_eq!(search_value(q), None, "{q}");
+        let refused = ask(&server.url(), &request("owner@example.org", false, "", q));
+        assert!(refused.messages.is_empty() && !refused.errors.is_empty(), "{q}");
+        assert_eq!(server.state().requests.len(), before, "{q}");
+    }
+    let mut forged = request("owner@example.org", false, "", "received:2026-10-12 has:summary");
+    forged.received = Some((Some(NOW), Some(NOW + 86_400)));
+    forged.next = format!("{}/v1.0/me/messages?$skip=50", server.url());
+    let refused = ask(&server.url(), &forged);
+    assert!(refused.messages.is_empty() && !refused.errors.is_empty());
+    assert_eq!(server.state().requests.len(), before);
     // A folder id that isn't one.
     let bad = ask(&server.url(), &request("owner@example.org", false, "a b\"c", "x"));
     assert!(!bad.errors.is_empty() && server.state().requests.len() == before);

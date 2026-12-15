@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Only the reviewed text goes to the same-origin Go relay. Results remain a preview.
+#[path = "redact_addresses.rs"]
+mod redact_addresses;
 use mailcraft_ui_egui::{MailApp, widgets};
 use serde_json::{Value, json};
 use std::sync::{
@@ -57,6 +59,7 @@ pub struct Assistant {
     task: Task,
     tone: usize,
     input: String,
+    before_hide: Option<String>,
     shortened: bool,
     output: String,
     note: Option<&'static str>,
@@ -67,6 +70,9 @@ pub struct Assistant {
 const TONES: [&str; 4] = ["Polish", "Shorten", "Professional", "Friendly"];
 
 impl Assistant {
+    pub fn force_mirror_refresh(&mut self) {
+        self.mirror.force_refresh();
+    }
     pub fn activity(&self, rows: &mut mailcraft_ui_egui::message_activity::MessageActivity) {
         self.filter.activity(rows);
         if self.pending.is_some()
@@ -87,6 +93,7 @@ impl Assistant {
         self.pending = None;
         self.source = None;
         self.input.clear();
+        self.before_hide = None;
         self.output.clear();
         self.note = None;
     }
@@ -139,8 +146,9 @@ impl Assistant {
         self.output.clear();
         let cancel = self.cancel.clone();
         let ctx = ctx.clone();
+        let task = self.task;
         wasm_bindgen_futures::spawn_local(async move {
-            let answer = complete(&ctx, messages, cancel).await;
+            let answer = if task == Task::Summary { summarize_manual(&ctx, messages, cancel).await } else { complete(&ctx, messages, cancel).await };
             let _ = tx.send(answer);
             ctx.request_repaint();
         });
@@ -288,10 +296,37 @@ impl Assistant {
         if self.shortened {
             ui.weak("The preview contains an excerpt. Some message content was omitted.");
         }
+        ui.add_enabled_ui(idle, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if self.before_hide.is_some() {
+                    if ui.link("Undo hiding addresses").clicked()
+                        && let Some(previous) = self.before_hide.take()
+                    {
+                        self.input = previous;
+                        changed = true;
+                    }
+                    ui.weak("Check the preview before sending.");
+                } else if ui
+                    .add_enabled(self.input.contains('@'), egui::Link::new("Hide email addresses"))
+                    .on_hover_text("Replace detected addresses with […] in this preview only. Check for missed addresses before sending.")
+                    .clicked()
+                {
+                    if let Some(masked) = redact_addresses::hide_addresses(&self.input) {
+                        self.before_hide = Some(std::mem::replace(&mut self.input, masked));
+                        changed = true;
+                    } else {
+                        self.note = Some("No addresses detected. Check the preview before sending.");
+                    }
+                }
+            });
+        });
         let rows = if self.output.is_empty() { 8 } else { 4 };
         egui::ScrollArea::vertical().id_salt(("assistant-preview", self.source)).max_height(rows as f32 * 21.).show(ui, |ui| {
             let field = egui::TextEdit::multiline(&mut self.input).desired_rows(rows).desired_width(f32::INFINITY).char_limit(LIMIT);
-            changed |= ui.add_enabled(idle, field).changed();
+            if ui.add_enabled(idle, field).changed() {
+                self.before_hide = None;
+                changed = true;
+            }
         });
         if changed {
             self.output.clear();
@@ -341,23 +376,116 @@ impl Assistant {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum SummaryKey {
+    Imap { email: String, uid_validity: u32, uid: u32 },
+    Content(String),
+}
+
+impl SummaryKey {
+    fn to_json(&self) -> Value {
+        match self {
+            Self::Imap { email, uid_validity, uid } => json!({
+                "kind": "imap",
+                "email": email,
+                "mailbox": "INBOX",
+                "uid_validity": uid_validity,
+                "uid": uid,
+            }),
+            Self::Content(digest) => json!({
+                "kind": "content",
+                "digest": digest,
+            }),
+        }
+    }
+}
+
 /// Shared by the reading pane and composer. The host supplies the model and credentials.
 pub(crate) async fn complete(ctx: &egui::Context, messages: Value, cancel: Arc<AtomicBool>) -> Result<String> {
-    completion(ctx, messages, cancel, false).await
+    completion(ctx, messages, cancel, None, None).await
 }
 pub(crate) async fn review_junk(ctx: &egui::Context, messages: Value, cancel: Arc<AtomicBool>) -> Result<String> {
-    completion(ctx, messages, cancel, true).await
+    completion(ctx, messages, cancel, Some("junk-review"), None).await
 }
-async fn completion(ctx: &egui::Context, messages: Value, cancel: Arc<AtomicBool>, review: bool) -> Result<String> {
-    let result = request_completion(messages, cancel, review).await;
-    if result.is_ok() || matches!(&result, Err(why) if *why==QUOTA) {
+async fn summarize_manual(ctx: &egui::Context, messages: Value, cancel: Arc<AtomicBool>) -> Result<String> {
+    completion(ctx, messages, cancel, Some("manual-summary"), None).await
+}
+pub(crate) async fn summarize_list(ctx: &egui::Context, messages: Value, key: &SummaryKey, cancel: Arc<AtomicBool>) -> Result<String> {
+    completion(ctx, messages, cancel, Some("list-summary"), Some(key)).await
+}
+pub(crate) async fn lookup_list_summary(key: &SummaryKey, cancel: Arc<AtomicBool>) -> Result<Option<String>> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Stopped.");
+    }
+    let w = web_sys::window().ok_or(ERROR)?;
+    let watch = crate::fetch::Watch::start(&w, cancel.clone(), Some(15_000)).map_err(|_| ERROR)?;
+    let init = RequestInit::new();
+    init.set_method("POST");
+    init.set_cache(web_sys::RequestCache::NoStore);
+    init.set_mode(web_sys::RequestMode::SameOrigin);
+    init.set_redirect(web_sys::RequestRedirect::Error);
+    init.set_signal(Some(&watch.controller.signal()));
+    let h = Headers::new().map_err(|_| ERROR)?;
+    h.set("Content-Type", "application/json").map_err(|_| ERROR)?;
+    crate::storage::guard_ai(&h)?;
+    init.set_headers(&h);
+    let payload = json!({"purpose":"list-summary","summary_key":key.to_json()});
+    init.set_body(&payload.to_string().into());
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Stopped.");
+    }
+    let r: Response = match JsFuture::from(w.fetch_with_str_and_init("/tunnel/summary-cache", &init)).await {
+        Ok(val) => val.dyn_into().map_err(|_| ERROR)?,
+        Err(_) if cancel.load(Ordering::Relaxed) => return Err("Stopped."),
+        Err(_) => return Err(ERROR),
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Stopped.");
+    }
+    match r.status() {
+        200 => (),
+        204 => return Ok(None),
+        401 | 403 => return Err("Session expired. Reopen Personal Mail."),
+        409 => return Err("Settings changed. Reopen Personal Mail before using AI."),
+        429 => return Err(THROTTLED),
+        _ => return Err(ERROR),
+    }
+    let data = crate::fetch::body(&r, 1 << 20).await.map_err(|_| INVALID)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Stopped.");
+    }
+    parse_answer(&data).map(Some)
+}
+async fn completion(
+    ctx: &egui::Context,
+    messages: Value,
+    cancel: Arc<AtomicBool>,
+    purpose: Option<&str>,
+    key: Option<&SummaryKey>,
+) -> Result<String> {
+    let result = request_completion(messages, cancel, purpose, key).await;
+    if result.is_ok() || matches!(&result, Err(why) if *why == QUOTA) {
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("mail-ai-quota"), result.is_err()));
         ctx.request_repaint();
     }
     result
 }
-async fn request_completion(messages: Value, cancel: Arc<AtomicBool>, review: bool) -> Result<String> {
+fn parse_answer(data: &[u8]) -> Result<String> {
+    let answer: Value = serde_json::from_slice(data).map_err(|_| INVALID)?;
+    if answer.pointer("/choices/0/finish_reason").and_then(Value::as_str).is_some_and(|v| v != "stop") {
+        return Err(INVALID);
+    }
+    let result = answer
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128 << 10)
+        .ok_or(INVALID)?;
+    Ok(result.to_owned())
+}
+async fn request_completion(messages: Value, cancel: Arc<AtomicBool>, purpose: Option<&str>, key: Option<&SummaryKey>) -> Result<String> {
     let w = web_sys::window().ok_or(ERROR)?;
+    let review = purpose == Some("junk-review");
     let watch = crate::fetch::Watch::start(&w, cancel.clone(), Some(if review { 30_000 } else { 90_000 })).map_err(|_| ERROR)?;
     let init = RequestInit::new();
     init.set_method("POST");
@@ -370,14 +498,21 @@ async fn request_completion(messages: Value, cancel: Arc<AtomicBool>, review: bo
     crate::storage::guard_ai(&h)?;
     init.set_headers(&h);
     let mut payload = json!({"stream":false,"messages":messages});
-    if review {
-        payload["purpose"] = json!("junk-review");
+    if let Some(purpose) = purpose {
+        payload["purpose"] = json!(purpose);
+    }
+    if let Some(key) = key {
+        payload["summary_key"] = key.to_json();
     }
     init.set_body(&payload.to_string().into());
     if cancel.load(Ordering::Relaxed) {
         return Err("Stopped.");
     }
-    let r: Response = JsFuture::from(w.fetch_with_str_and_init("/tunnel/llm", &init)).await.map_err(|_| ERROR)?.dyn_into().map_err(|_| ERROR)?;
+    let r: Response = match JsFuture::from(w.fetch_with_str_and_init("/tunnel/llm", &init)).await {
+        Ok(val) => val.dyn_into().map_err(|_| ERROR)?,
+        Err(_) if cancel.load(Ordering::Relaxed) => return Err("Stopped."),
+        Err(_) => return Err(ERROR),
+    };
     match r.status() {
         200 => (),
         401 | 403 => return Err("Session expired. Reopen Personal Mail."),
@@ -394,15 +529,5 @@ async fn request_completion(messages: Value, cancel: Arc<AtomicBool>, review: bo
     if cancel.load(Ordering::Relaxed) {
         return Err("Stopped.");
     }
-    let answer: Value = serde_json::from_slice(&data).map_err(|_| INVALID)?;
-    if answer.pointer("/choices/0/finish_reason").and_then(Value::as_str).is_some_and(|v| v != "stop") {
-        return Err(INVALID);
-    }
-    let result = answer
-        .pointer("/choices/0/message/content")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 128 << 10)
-        .ok_or(INVALID)?;
-    Ok(result.to_owned())
+    parse_answer(&data)
 }

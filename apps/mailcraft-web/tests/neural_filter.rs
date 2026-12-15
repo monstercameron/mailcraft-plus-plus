@@ -91,3 +91,55 @@ fn category_guidance_survives_reload_and_rejects_stale_scores() {
     assert!(restored.mailbox.neural_guidance.is_empty());
     assert!(neural::labels(&restored.mailbox, account) == original);
 }
+
+#[test]
+fn category_rechecks_preserve_manual_tags_and_move_only_managed_mail() {
+    let mut mb = Mailbox::with_local_account("Test", "test@example.org");
+    let account = mb.accounts[0].id;
+    let inbox = mb.folder_of_kind(account, FolderKind::Inbox).unwrap();
+    let mut s = Session::new(mb);
+    neural::add(&mut s, account, "Travel", "Trips", "#2F6FD0", None).unwrap();
+    neural::add(&mut s, account, "Receipts", "Payments", "#2F6FD0", None).unwrap();
+    let choices = neural::labels(&s.mailbox, account);
+    let id = s
+        .mailbox
+        .add_message(Message {
+            account,
+            folder: choices[0].folder,
+            read: true,
+            categories: vec!["Travel".into(), "Personal".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    let old = vec!["Travel".into()];
+    let before = s.mailbox.message(id).unwrap().clone();
+    assert!(neural::refile(&mut s, account, id, &choices, &[0.1], &old, true).is_err());
+    assert!(neural::refile(&mut s, account, id, &choices, &[0.1, f64::NAN], &old, true).is_err());
+    assert_eq!(s.mailbox.message(id), Some(&before));
+    neural::refile(&mut s, account, id, &choices, &[0.1, 0.98], &old, true).unwrap();
+    let m = s.mailbox.message(id).unwrap();
+    assert!(m.read && !m.has_category("Travel") && m.has_category("Personal") && m.has_category("Receipts"));
+    assert_eq!(m.folder, choices[1].folder);
+    neural::refile(&mut s, account, id, &choices, &[0.1, 0.98], &old, true).unwrap();
+    assert_eq!(s.mailbox.message(id).unwrap().categories.len(), 2);
+    neural::refile(&mut s, account, id, &choices, &[0.1, 0.1], &["Receipts".into()], false).unwrap();
+    assert_eq!(s.mailbox.message(id).unwrap().folder, choices[1].folder);
+    neural::refile(&mut s, account, id, &choices, &[0.1, 0.1], &["Receipts".into()], true).unwrap();
+    assert_eq!(s.mailbox.message(id).unwrap().folder, inbox);
+    assert_eq!(s.mailbox.messages.len(), 1);
+}
+
+#[test]
+fn renamed_category_retains_its_filing_guidance() {
+    let mb = Mailbox::with_local_account("Test", "test@example.org");
+    let account = mb.accounts[0].id;
+    let mut s = Session::new(mb);
+    neural::add(&mut s, account, "Travel", "Trips", "#2F6FD0", None).unwrap();
+    let old = neural::labels(&s.mailbox, account);
+    neural::refine(&mut s, account, &old[0], "Paid travel", "Airfare", "Ads").unwrap();
+    s.mailbox.rename_category(account, "Travel", "Trips").unwrap();
+    let current = neural::labels(&s.mailbox, account);
+    assert_eq!(current[0].name, "Trips");
+    assert_eq!(current[0].hint, "Paid travel");
+    assert_eq!(current[0].include, "Airfare");
+}

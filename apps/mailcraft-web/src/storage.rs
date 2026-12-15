@@ -31,7 +31,9 @@ struct Doc {
 }
 thread_local! {
     static RECEIVE_ONLY:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};
+    static GMAIL_API:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};
     static TOTAL:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
+    static RESCAN:RefCell<Option<Text>>=const {RefCell::new(None)};
     static MAILBOX:RefCell<Doc>=RefCell::new(Doc::default());
     static PREFS:RefCell<Doc>=RefCell::new(Doc::default());
 }
@@ -39,11 +41,17 @@ type Slot = &'static std::thread::LocalKey<RefCell<Doc>>;
 fn slot(path: &str) -> Slot {
     if path == MAIL { &MAILBOX } else { &PREFS }
 }
+pub fn gmail_api() -> bool {
+    GMAIL_API.with(std::cell::Cell::get)
+}
 pub fn receive_only() -> bool {
-    RECEIVE_ONLY.with(std::cell::Cell::get)
+    RECEIVE_ONLY.with(std::cell::Cell::get) && !gmail_api()
 }
 pub fn total() -> usize {
     TOTAL.with(std::cell::Cell::get)
+}
+pub fn take_rescan() -> Option<Rc<str>> {
+    RESCAN.with_borrow_mut(Option::take)
 }
 pub fn mailbox_present() -> bool {
     MAILBOX.with_borrow(|d| d.value.is_some())
@@ -131,6 +139,7 @@ async fn exchange(path: &str, patch: Option<(&str, &str, &str)>) -> Result<(Stri
     init.set_mode(web_sys::RequestMode::SameOrigin);
     init.set_redirect(web_sys::RequestRedirect::Error);
     if path == MAIL {
+        h.set("X-Mail-Rescan", "1").map_err(|_| OFFLINE)?;
         h.set("X-Inbox-Page", &crate::web::page_number().to_string()).map_err(|_| OFFLINE)?;
     }
     if let Some((rev, base, next)) = patch {
@@ -149,6 +158,7 @@ async fn exchange(path: &str, patch: Option<(&str, &str, &str)>) -> Result<(Stri
         return Err("Encrypted server unavailable · reopen Personal Mail");
     }
     RECEIVE_ONLY.with(|flag| flag.set(r.headers().get("X-Mail-Receive-Only").ok().flatten().as_deref() == Some("1")));
+    GMAIL_API.with(|flag| flag.set(r.headers().get("X-Mail-Gmail-API").ok().flatten().as_deref() == Some("1")));
     match r.status() {
         412 => return Err(CONFLICT),
         413 => return Err("Storage limit reached · export your mailbox"),
@@ -265,7 +275,10 @@ fn start(path: &'static str) {
             let mut new_rev = None;
             let mut missed = false;
             let problem = match updated {
-                Ok((v, _)) => {
+                Ok((v, batch)) => {
+                    if path == MAIL && batch.is_some() {
+                        RESCAN.with_borrow_mut(|r| *r = batch);
+                    }
                     let error = retire(path, &text).await.err();
                     new_rev = Some(v);
                     error

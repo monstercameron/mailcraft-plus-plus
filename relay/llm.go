@@ -2,20 +2,27 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
 
 const (
-	openAIResponsesURL = "https://api.openai.com/v1/responses"
-	defaultMailModel   = "gpt-6-luna"
-	mailInputLimit     = 96 << 10
-	mailAnswerLimit    = 1 << 20
-	mailOutputTokens   = 2048
+	openAIResponsesURL  = "https://api.openai.com/v1/responses"
+	defaultMailModel    = "gpt-6-luna"
+	mailInputLimit      = 96 << 10
+	mailAnswerLimit     = 1 << 20
+	mailOutputTokens    = 2048
+	purposeTranslate    = "translate"
+	translateInputLimit = 32 << 10
+	maxTranslateChars   = 16000
+	maxTranslateBytes   = 48 << 10
 )
 
 // Only an explicitly configured Chat Completions endpoint may replace OpenAI.
@@ -45,23 +52,73 @@ type mailPrompt struct {
 	Content string `json:"content"`
 }
 
+type preparedMailRequest struct {
+	payload       []byte
+	cacheKey      string
+	summaryBounds summaryBounds
+}
+
 // Rebuild using only bounded text messages. Never forward tools, file handles,
-// image URLs, conversation identifiers or model parameters from the client.
+// image URLs, conversation identifiers, cache keys or model parameters from the client.
 func (s *relay) mailModelRequest(b []byte) ([]byte, int) {
+	prep, status := s.prepareMailModelRequest(b)
+	return prep.payload, status
+}
+
+func (s *relay) prepareMailModelRequest(b []byte) (preparedMailRequest, int) {
 	var in struct {
-		Purpose  string       `json:"purpose"`
-		Messages []mailPrompt `json:"messages"`
-		Stream   bool         `json:"stream"`
+		Purpose    string       `json:"purpose"`
+		Messages   []mailPrompt `json:"messages"`
+		Stream     bool         `json:"stream"`
+		SummaryKey *summaryKey  `json:"summary_key"`
 	}
 	if !utf8.Valid(b) || json.Unmarshal(b, &in) != nil || len(in.Messages) > 8 {
-		return nil, 400
+		return preparedMailRequest{}, 400
+	}
+	var cacheKey string
+	var bounds summaryBounds
+	switch in.Purpose {
+	case "":
+		if in.SummaryKey != nil {
+			return preparedMailRequest{}, 400
+		}
+	case "junk-review":
+		if in.SummaryKey != nil {
+			return preparedMailRequest{}, 400
+		}
+	case purposeListSummary:
+		if in.Stream {
+			return preparedMailRequest{}, 400
+		}
+		var ok bool
+		cacheKey, ok = listSummaryCacheKey(in.SummaryKey)
+		if !ok {
+			return preparedMailRequest{}, 400
+		}
+		bounds = listSummaryBounds
+		bounds.source = in.SummaryKey
+	case purposeManualSummary:
+		if in.Stream || in.SummaryKey != nil {
+			return preparedMailRequest{}, 400
+		}
+		bounds = manualSummaryBounds
+	case purposeTranslate:
+		if in.Stream || in.SummaryKey != nil {
+			return preparedMailRequest{}, 400
+		}
+		if len(in.Messages) != 2 || in.Messages[0].Role != "system" || in.Messages[1].Role != "user" {
+			return preparedMailRequest{}, 400
+		}
+		bounds = summaryBounds{chars: maxTranslateChars, bytes: maxTranslateBytes}
+	default:
+		return preparedMailRequest{}, 400
 	}
 	// Automated junk review is opt-in for Luna only. Never silently forward
 	// mail to an alternate chat endpoint selected for interactive editing.
 	review := in.Purpose == "junk-review"
 	if review && (!s.responsesAPI || s.llmModel != defaultMailModel || in.Stream || len(in.Messages) != 2 ||
 		in.Messages[0].Role != "system" || in.Messages[1].Role != "user") {
-		return nil, 422
+		return preparedMailRequest{}, 422
 	}
 	size := 0
 	user := false
@@ -71,18 +128,28 @@ func (s *relay) mailModelRequest(b []byte) ([]byte, int) {
 			user = true
 		case "system", "developer":
 		default:
-			return nil, 400
+			return preparedMailRequest{}, 400
 		}
 		if strings.TrimSpace(m.Content) == "" {
-			return nil, 400
+			return preparedMailRequest{}, 400
 		}
 		size += len(m.Content)
 		if size > mailInputLimit {
-			return nil, 413
+			return preparedMailRequest{}, 413
 		}
 	}
-	if !user && (s.responsesAPI || len(in.Messages) > 0) {
-		return nil, 400
+	translate := in.Purpose == purposeTranslate
+	if translate && size > translateInputLimit {
+		return preparedMailRequest{}, 413
+	}
+	summary := in.Purpose == purposeListSummary || in.Purpose == purposeManualSummary || translate
+	if !user && (summary || s.responsesAPI || len(in.Messages) > 0) {
+		return preparedMailRequest{}, 400
+	}
+	if in.Purpose == purposeManualSummary {
+		cacheKey = manualSummaryCacheKey(in.Messages)
+	} else if translate {
+		cacheKey = translateCacheKey(s.llmModel, in.Messages)
 	}
 	payload := map[string]any{}
 	if s.llmModel != "" {
@@ -95,7 +162,7 @@ func (s *relay) mailModelRequest(b []byte) ([]byte, int) {
 		payload["max_output_tokens"] = mailOutputTokens
 		if review {
 			if size > 20<<10 {
-				return nil, 413
+				return preparedMailRequest{}, 413
 			}
 			payload["max_output_tokens"] = 32
 		}
@@ -109,52 +176,40 @@ func (s *relay) mailModelRequest(b []byte) ([]byte, int) {
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return nil, 400
+		return preparedMailRequest{}, 400
 	}
-	return raw, 0
+	return preparedMailRequest{payload: raw, cacheKey: cacheKey, summaryBounds: bounds}, 0
+}
+
+func translateCacheKey(model string, messages []mailPrompt) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte("translation-cache-v1\x00" + purposeTranslate + "\x00"))
+	_, _ = h.Write([]byte(strconv.Itoa(len(model))))
+	_, _ = h.Write([]byte{':'})
+	_, _ = h.Write([]byte(model))
+	_, _ = h.Write([]byte{0})
+	for _, m := range messages {
+		_, _ = h.Write([]byte(strconv.Itoa(len(m.Role))))
+		_, _ = h.Write([]byte{':'})
+		_, _ = h.Write([]byte(m.Role))
+		_, _ = h.Write([]byte{':'})
+		_, _ = h.Write([]byte(strconv.Itoa(len(m.Content))))
+		_, _ = h.Write([]byte{':'})
+		_, _ = h.Write([]byte(m.Content))
+		_, _ = h.Write([]byte{0})
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
 // Return a text-only Chat Completions envelope the existing browser client understands.
 // Reject a partial rewrite and strip provider metadata.
 func writeMailAnswer(w http.ResponseWriter, r io.Reader) {
-	var response struct {
-		Status string
-		Output []struct {
-			Type, Role, Status string
-			Content            []struct{ Type, Text string }
-		}
-	}
-	b, err := io.ReadAll(io.LimitReader(r, mailAnswerLimit+1))
-	if err != nil || len(b) > mailAnswerLimit || !utf8.Valid(b) || json.Unmarshal(b, &response) != nil || response.Status != "completed" {
+	text, ok := parseResponsesAnswer(r)
+	if !ok {
 		w.WriteHeader(502)
 		return
 	}
-	var result strings.Builder
-	for _, item := range response.Output {
-		if item.Type != "message" || item.Role != "assistant" {
-			continue
-		}
-		if item.Status != "" && item.Status != "completed" {
-			w.WriteHeader(502)
-			return
-		}
-		for _, part := range item.Content {
-			if part.Type != "output_text" {
-				w.WriteHeader(502)
-				return
-			}
-			if result.Len() > 0 {
-				result.WriteByte('\n')
-			}
-			result.WriteString(part.Text)
-		}
-	}
-	if strings.TrimSpace(result.String()) == "" {
-		w.WriteHeader(502)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": mailPrompt{Role: "assistant", Content: result.String()}}}})
+	writeMailText(w, text)
 }
 
 // Only distinguish exhausted billing quota from transient throttling. Provider

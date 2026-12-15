@@ -1,7 +1,12 @@
+// SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Keep attachments at the relay. Only the manifest enters WASM. Downloads
 //! use a normal same-origin browser navigation to a session-protected URL.
+#[path = "attachment_search.rs"]
+mod attachment_search;
+
 use crate::mirror;
+use attachment_search::{AttachmentView, MAX_QUERY_CHARS, SortOrder};
 use mailcraft_ui_egui::MailApp;
 use serde::Deserialize;
 use serde_json::json;
@@ -58,12 +63,14 @@ pub struct ServerFiles {
     target: Option<(u64, u64)>,
     rx: Option<mpsc::Receiver<Result<Manifest, &'static str>>>,
     manifest: Option<Manifest>,
+    view: AttachmentView,
     note: Option<&'static str>,
     cancel: Arc<AtomicBool>,
 }
 impl ServerFiles {
     fn close(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        self.view.reset();
         *self = Self::default();
     }
     pub fn ui(&mut self, app: &MailApp, ctx: &egui::Context) {
@@ -97,7 +104,11 @@ impl ServerFiles {
                 Ok(answer) => {
                     self.rx = None;
                     match answer {
-                        Ok(data) => self.manifest = Some(data),
+                        Ok(data) => {
+                            let files = data.files.as_deref().unwrap_or_default();
+                            self.view.load(files.iter().map(|file| (file.name.as_str(), file.size)));
+                            self.manifest = Some(data);
+                        }
                         Err(e) => self.note = Some(e),
                     }
                 }
@@ -123,15 +134,50 @@ impl ServerFiles {
                     let files = data.files.as_deref().unwrap_or_default();
                     if files.is_empty() {
                         ui.label("No attached files found.");
-                    }
-                    for file in files {
+                    } else {
                         ui.horizontal(|ui| {
-                            ui.add_sized([228., 22.], egui::Label::new(&file.name).truncate()).on_hover_text(&file.name);
-                            ui.weak(bytes(file.size));
-                            if ui.button("Download").clicked() && save(&file.url).is_none() {
-                                self.note = Some("Could not start the download.");
+                            ui.add(
+                                egui::TextEdit::singleline(self.view.query_mut())
+                                    .hint_text("Search attachments…")
+                                    .char_limit(MAX_QUERY_CHARS)
+                                    .desired_width(185.),
+                            );
+                            if ui.add_enabled(self.view.has_query(), egui::Button::new("Clear")).clicked() {
+                                self.view.clear_query();
                             }
+                            let mut sort = self.view.sort();
+                            egui::ComboBox::from_id_salt("server-files-sort").selected_text(sort.label()).width(135.).show_ui(ui, |ui| {
+                                for order in SortOrder::ALL {
+                                    ui.selectable_value(&mut sort, order, order.label());
+                                }
+                            });
+                            self.view.set_sort(sort);
                         });
+                        self.view.sync();
+                        let summary = self.view.summary();
+                        let size_text = if summary.matched_count == summary.total_count {
+                            bytes(summary.matched_bytes)
+                        } else {
+                            format!("{} of {}", bytes(summary.matched_bytes), bytes(summary.total_bytes))
+                        };
+                        ui.weak(format!("Showing {} of {} · {size_text}", summary.matched_count, summary.total_count));
+                        if summary.matched_count == 0 {
+                            ui.label("No attachments match your search.");
+                        }
+                        for &idx in self.view.visible_indices() {
+                            let Some(file) = files.get(idx) else {
+                                continue;
+                            };
+                            ui.push_id(idx, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.add_sized([228., 22.], egui::Label::new(&file.name).truncate()).on_hover_text(&file.name);
+                                    ui.weak(bytes(file.size));
+                                    if ui.button("Download").clicked() && save(&file.url).is_none() {
+                                        self.note = Some("Could not start the download.");
+                                    }
+                                });
+                            });
+                        }
                     }
                     ui.separator();
                     ui.weak(format!("Encrypted storage    {} of {} used", bytes(data.used), bytes(data.limit)));

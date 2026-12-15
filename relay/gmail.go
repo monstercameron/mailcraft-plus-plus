@@ -546,6 +546,10 @@ func (s *relay) gmailAPI(out http.ResponseWriter, r *http.Request, key string) {
 		KnownUIDs       []imap.UID
 		After           imap.UID
 		Limit           int
+		Since           int64
+		Until           int64
+		CursorDate      *int64
+		CursorUID       imap.UID
 	}
 	if json.NewDecoder(http.MaxBytesReader(out, r.Body, 32<<10)).Decode(&req) != nil || (req.Page != nil && *req.Page < 0) || req.Email == "" || len(req.Email) > 320 || strings.ContainsAny(req.Email, "\x00\r\n") {
 		if key == "gmail-start" {
@@ -558,6 +562,10 @@ func (s *relay) gmailAPI(out http.ResponseWriter, r *http.Request, key string) {
 	switch key {
 	case "gmail-reconcile":
 		s.store.reconcile(r.Context(), out, req.Email, req.Validity, req.KnownUIDs, req.Page)
+	case "gmail-history-count":
+		s.historyCount(r.Context(), out, w, req.Email, req.Validity, req.Since, req.Until, req.CursorDate, req.CursorUID)
+	case "gmail-history-batch":
+		s.historyBatch(r.Context(), out, req.Email, req.Validity, req.Since, req.Until, req.Page, req.Limit, req.CursorDate, req.CursorUID, req.KnownUIDs)
 	case "gmail-arrivals":
 		if req.Limit < 1 || req.Limit > 32 || req.Validity == 0 {
 			bad(400)
@@ -643,6 +651,12 @@ func (s *relay) gmailAPI(out http.ResponseWriter, r *http.Request, key string) {
 			s.listAttachments(out, r, w, req.Email, req.Validity, req.UID, id)
 			return
 		}
+		if idx, err := s.store.completeIndex(r.Context(), account); err == nil && idx.Validity == req.Validity {
+			if row, found := idx.find(req.UID); found && row.Size > browserLimit {
+				bad(413)
+				return
+			}
+		}
 		data, status := s.messageSource(r.Context(), w, req.Email, req.Validity, req.UID, id, browserLimit)
 		if status != 200 {
 			bad(status)
@@ -654,6 +668,8 @@ func (s *relay) gmailAPI(out http.ResponseWriter, r *http.Request, key string) {
 		}
 		out.Header().Set("Content-Type", "application/octet-stream")
 		out.Write(data)
+	case "gmail-trash":
+		s.trashGmail(out, r, w, req.Email, req.Validity, req.UID)
 	default:
 		bad(404)
 	}

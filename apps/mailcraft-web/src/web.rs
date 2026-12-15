@@ -154,6 +154,8 @@ pub fn start() {
                         rewrite: Default::default(),
                         list: Default::default(),
                         files: Default::default(),
+                        trash: Default::default(),
+                        translator: Default::default(),
                     }))
                 }),
             )
@@ -296,11 +298,14 @@ struct WebShell {
     rewrite: crate::rewrite::Rewrite,
     list: crate::list_summaries::Previews,
     files: crate::server_files::ServerFiles,
+    trash: crate::gmail_trash::GmailTrash,
+    translator: crate::translation::Translator,
 }
 
 impl eframe::App for WebShell {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if crate::screen_lock::covered() {
+            self.translator.clear(ctx);
             return;
         }
         let dropped = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
@@ -339,6 +344,8 @@ impl eframe::App for WebShell {
         let mut activity = mailcraft_ui_egui::message_activity::MessageActivity::default();
         self.assistant.activity(&mut activity);
         self.list.activity(&self.app, &mut activity);
+        self.trash.activity(&mut activity);
+        self.translator.activity(&mut activity);
         activity.publish(ui.ctx());
         self.app.ui(ui);
         crate::screen_lock::action(ui.ctx(), &mut self.app);
@@ -346,8 +353,17 @@ impl eframe::App for WebShell {
             return;
         }
         self.list.update(&mut self.app, ui.ctx());
+        if !page::is_ephemeral(&query()) && writer() {
+            self.translator.update(&self.app, ui.ctx());
+        } else {
+            self.translator.clear(ui.ctx());
+        }
         self.files.ui(&self.app, ui.ctx());
         self.rewrite.ui(&mut self.app, ui.ctx());
+        self.trash.ui(&mut self.app, ui.ctx(), page::is_ephemeral(&query()));
+        if self.trash.take_refresh() {
+            self.assistant.force_mirror_refresh();
+        }
         open_links(ui.ctx());
 
         // Capture changes after the widgets handle the click, including when

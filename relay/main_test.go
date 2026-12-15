@@ -89,7 +89,7 @@ func TestGuards(t *testing.T) {
 	if _, err := upstream("http://public.example/", ""); err == nil {
 		t.Fatal("clear text")
 	}
-	for _, route := range []string{"/tunnel/imap", "/tunnel/smtp", "/tunnel/llm", "/tunnel/jev", "/store/mailbox", "/store/gmail-start", "/store/gmail-status", "/store/gmail-index", "/store/gmail-message", "/store/gmail-stop"} {
+	for _, route := range []string{"/tunnel/imap", "/tunnel/smtp", "/tunnel/llm", "/tunnel/jev", "/store/mailbox", "/store/gmail-start", "/store/gmail-status", "/store/gmail-index", "/store/gmail-message", "/store/gmail-trash", "/store/gmail-stop"} {
 		for _, bad := range []string{"session", "origin", "host"} {
 			req := httptest.NewRequest("POST", s.origin+route, nil)
 			req.Header.Set("Origin", s.origin)

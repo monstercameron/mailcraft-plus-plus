@@ -60,6 +60,42 @@ fn candidates(app: &mut MailApp, ctx: &egui::Context, m: &Arc<Message>) -> Arc<V
     items
 }
 
+fn conflicts(s: &mailcraft_engine::Session, item: &detect::Found) -> bool {
+    // Match forms::event::new_span. A date alone covers the full local day.
+    let start = item.start;
+    let end = if item.all_day { mailcraft_time::DateTime::at_midnight(start.date.add_days(1)) } else { start.add_minutes(30) };
+    mailcraft_engine::cmd::calendar::occurrences(s, start.date, end.date).iter().any(|slot| {
+        slot.start < end
+            && slot.end > start
+            && slot.end > slot.start
+            && s.mailbox.event(slot.event).is_some_and(|e| !e.cancelled && e.show_as != mailcraft_model::ShowAs::Free)
+    })
+}
+
+#[derive(Clone)]
+struct Busy {
+    opening: u64,
+    revision: u64,
+    items: Weak<Vec<detect::Found>>,
+    conflicts: Arc<Vec<bool>>,
+}
+
+fn busy_items(ctx: &egui::Context, s: &mailcraft_engine::Session, items: &Arc<Vec<detect::Found>>) -> Arc<Vec<bool>> {
+    let id = key().with("busy");
+    let weak = Arc::downgrade(items);
+    if let Some(saved) = ctx.data(|d| d.get_temp::<Busy>(id))
+        && saved.opening == s.openings()
+        && saved.revision == s.rev()
+        && saved.items.ptr_eq(&weak)
+    {
+        return saved.conflicts;
+    }
+    let conflicts = Arc::new(items.iter().map(|item| conflicts(s, item)).collect::<Vec<_>>());
+    let saved = Busy { opening: s.openings(), revision: s.rev(), items: weak, conflicts: conflicts.clone() };
+    ctx.data_mut(|d| d.insert_temp(id, saved));
+    conflicts
+}
+
 fn open(app: &mut MailApp, m: &Message, item: &detect::Found) {
     let here = app.session.zone();
     if (!item.all_day && here.instant(item.start) <= app.session.now()) || (item.all_day && item.start.date <= app.session.today()) {
@@ -88,6 +124,8 @@ pub(super) fn show(app: &mut MailApp, ui: &mut egui::Ui, m: &Arc<Message>, place
     if items.is_empty() {
         return;
     }
+    let busy = busy_items(ui.ctx(), &app.session, &items);
+    let conflict = |i: usize| busy.get(i).copied().unwrap_or(false);
     let t = theme::Tokens::get(ui.ctx());
     let zone = app.session.zone().label();
     let twelve = app.session.prefs.twelve_hour;
@@ -105,12 +143,21 @@ pub(super) fn show(app: &mut MailApp, ui: &mut egui::Ui, m: &Arc<Message>, place
             if items.len() > 1 {
                 egui::ComboBox::from_id_salt(id).selected_text(label(item)).width((width - 150.).clamp(100., 320.)).truncate().show_ui(ui, |ui| {
                     for (n, candidate) in items.iter().enumerate() {
-                        ui.selectable_value(&mut choice, n, label(candidate)).on_hover_text(&candidate.source);
+                        let mut title = label(candidate);
+                        if conflict(n) {
+                            title.push_str(" - ");
+                            title.push_str(tl!("Possible conflict"));
+                        }
+                        ui.selectable_value(&mut choice, n, title).on_hover_text(&candidate.source);
                     }
                 });
                 ui.data_mut(|d| d.insert_temp(id, choice));
             } else {
                 ui.label(egui::RichText::new(label(item)).font(theme::semibold(12.)).color(t.text));
+            }
+            if conflict(choice) {
+                ui.label(egui::RichText::new(tl!("Possible conflict")).font(theme::semibold(12.)).color(t.orange))
+                    .on_hover_text(tl!("An event on a visible calendar overlaps this appointment."));
             }
             if widgets::icon_text_button(ui, "calendar", tl!("Add to calendar"), true)
                 .on_hover_text(tl!("Review the date and time before saving an appointment."))

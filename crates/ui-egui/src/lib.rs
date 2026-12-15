@@ -51,8 +51,6 @@ mod accent_custom_tests;
 #[cfg(test)]
 mod account_card_tests;
 mod account_setup;
-#[cfg(target_arch = "wasm32")]
-pub mod google_password;
 pub mod address_book;
 mod advanced_search;
 pub mod agent_gate;
@@ -73,6 +71,8 @@ mod attachment_menu_tests;
 mod attachment_open;
 #[cfg(test)]
 mod attachment_preview_rtl_tests;
+#[cfg(target_arch = "wasm32")]
+pub mod google_password;
 #[cfg(test)]
 mod keep_pictures_tests;
 #[cfg(test)]
@@ -246,10 +246,10 @@ mod list_keys_tests;
 #[cfg(test)]
 mod list_rearrange_tests;
 pub mod mail_view;
-pub mod message_activity;
 mod meeting_dialogs;
 pub mod menubar;
 mod merge_contacts;
+pub mod message_activity;
 mod microsoft_removed;
 #[cfg(test)]
 mod module_foot_tests;
@@ -1158,6 +1158,10 @@ pub struct UiState {
     pub neural_luna_review: bool,
     #[cfg(target_arch = "wasm32")]
     pub list_summaries: bool,
+    /// Show a bounded popover with the full saved summary after hovering a message row.
+    /// On unless the owner turns it off; kept as `summaryHover`.
+    #[serde(deserialize_with = "spelling::read_on")]
+    pub summary_hover: bool,
     pub tab: String,
     pub backstage: bool,
     pub backstage_page: String,
@@ -1362,6 +1366,7 @@ impl Default for UiState {
             neural_luna_review: false,
             #[cfg(target_arch = "wasm32")]
             list_summaries: false,
+            summary_hover: true,
             never_scan: ScanExclusions::default(),
             tab: "Home".into(),
             backstage: false,
@@ -7244,6 +7249,7 @@ impl MailApp {
         }
         // Waiting for the mailbox: the opening screen and nothing else.
         if self.opening.is_some() {
+            mail_view::summary_hover::reset(&ctx);
             opening::show(self, ui);
             return;
         }
@@ -7279,6 +7285,7 @@ impl MailApp {
         // Shortcuts first, so the frame shows what the key did.
         keys::global_shortcuts(self, &ctx);
         if self.ui.backstage {
+            mail_view::summary_hover::reset(&ctx);
             backstage::show(self, ui);
         } else {
             // The module bar stands beside the tabs and the ribbon, from under the title bar down
@@ -7299,9 +7306,18 @@ impl MailApp {
             ribbon::show(self, ui);
             egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| match self.session.view.module {
                 mailcraft_engine::Module::Mail => mail_view::show(self, ui),
-                mailcraft_engine::Module::Calendar => calendar_view::show(self, ui),
-                mailcraft_engine::Module::People => people_view::show(self, ui),
-                mailcraft_engine::Module::Tasks => tasks_view::show(self, ui),
+                mailcraft_engine::Module::Calendar => {
+                    mail_view::summary_hover::reset(&ctx);
+                    calendar_view::show(self, ui);
+                }
+                mailcraft_engine::Module::People => {
+                    mail_view::summary_hover::reset(&ctx);
+                    people_view::show(self, ui);
+                }
+                mailcraft_engine::Module::Tasks => {
+                    mail_view::summary_hover::reset(&ctx);
+                    tasks_view::show(self, ui);
+                }
             });
         }
         windows::compose_window::back(self, fronted);

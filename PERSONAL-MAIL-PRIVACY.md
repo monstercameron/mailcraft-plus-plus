@@ -1,0 +1,21 @@
+# Personal Mail privacy policy
+
+Personal Mail is a self-hosted mail client for a single owner. The person operating the server controls that copy of the app, its configuration and its data. The public source repository does not receive your mail.
+
+## Google data
+
+**Sending.** If you connect Google, Personal Mail requests your account identity and email address to check that you are the configured sender. The Gmail send permission lets the relay deliver messages and replies you submit, including recipients, attachments and quoted text, through Google. It does not grant access to read or delete your mailbox. The server encrypts its refresh token in SQLite. The browser does not receive it.
+
+**Reading.** A separate Gmail app password lets the relay read the Inbox over IMAP, synchronize read, flagged and answered status, and move a specific message to Gmail Trash when you confirm. The password remains in memory for the connection. MailCraft’s filing rules and folders are local. The server keeps encrypted mail, attachments, summaries, translations, preferences, rules and drafts. A signed-in device can display decrypted content. Copies you download or place on the clipboard are controlled by that device.
+
+## Optional processing
+
+When you enable automatic filtering, TypeSafe Jev receives the sender, subject, category guidance and a limited excerpt. Enabling summaries sends visible message excerpts to the configured language model. You can also request translation, share selected text for rewriting, request a reply, or opt into a second junk review. Optional identity research can send professional contact details and a company domain to OpenAI for web searches. These features are separate from Google authorization. The [guide](PERSONAL-MAIL.md) describes their controls and exclusions. Providers process requests under the owner’s service agreements.
+
+Personal Mail’s use and transfer of information received from Google APIs follows the [Google API Services User Data Policy](https://developers.google.com/terms/api-services-user-data-policy), including its Limited Use requirements. The software does not sell mailbox data, serve ads, train general-purpose models or grant developers access to your inbox.
+
+## Retention and control
+
+Revoke sending permission through [Google Account connections](https://myaccount.google.com/connections) and revoke the app password separately under [App Passwords](https://myaccount.google.com/apppasswords). Revocation prevents future authorized use. It does not erase cached data. The operator retains the encrypted server volume and any backups until removed. To delete all stored data, the operator must remove the volume and backups, which also removes local-only folders, drafts, preferences and rules. Removing those files does not remove the originals from Gmail. Gmail controls its own Trash retention.
+
+For access, corrections or deletion, contact the operator of your installation using the support contact shown on the Google consent screen. Keep private data and credentials out of public issues.
