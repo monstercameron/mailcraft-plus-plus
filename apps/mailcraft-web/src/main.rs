@@ -25,6 +25,8 @@ mod gmail_trash;
 mod gmail_trash_tests;
 mod history_plan;
 #[cfg(any(target_arch = "wasm32", test))]
+mod importance_match;
+#[cfg(any(target_arch = "wasm32", test))]
 mod importance_topics;
 mod jmap_rules;
 #[cfg(test)]

@@ -107,7 +107,7 @@ impl Filter {
                 && mb.imap_key(m).is_some_and(|k| k.uid == job.uid && k.uid_validity == job.epoch && k.remote.eq_ignore_ascii_case("INBOX"))
         });
         if current {
-            let result = answer.and_then(|(scores, _)| {
+            let result = answer.and_then(|(scores, _, _)| {
                 if scores.is_empty() {
                     return Ok(());
                 }

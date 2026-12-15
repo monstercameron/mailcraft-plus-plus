@@ -39,6 +39,7 @@ pub struct Trainer {
     working: Option<Request>,
     manage: bool,
     scanned: Option<(u64, u64)>,
+    preview: Option<(u64, u64, usize, usize, usize)>,
 }
 impl Trainer {
     pub fn clear(&mut self, ctx: &egui::Context) {
@@ -66,7 +67,7 @@ impl Trainer {
                 self.working = None;
             }
             self.queued.retain(|f| f.lesson.rule.message != id);
-            if let Some(prev) = self.prompt.take().filter(|p| p.lesson.rule.message != id) {
+            if let Some(prev) = self.prompt.take().filter(|p| p.lesson.rule.message != id && p.deadline.is_some_and(|t| t <= now_ms())) {
                 self.enqueue(app, prev);
             }
             if let Some(lesson) = Lesson::capture(app, id, important) {
@@ -167,7 +168,7 @@ impl Trainer {
         if !f.sender_only && f.lesson.rule.terms.len() < 2 {
             app.status("Importance changed for this message only. Too few distinctive words.");
         } else if self.queued.len() >= 8 {
-            Self::finish(app, &f, None);
+            app.status("Only this message changed. Finish pending lessons before teaching more.");
         } else {
             self.queued.push_back(f);
         }
@@ -220,7 +221,7 @@ impl Trainer {
         }
         let mut remove = None;
         egui::Window::new("Learned importance rules").open(&mut self.manage).default_width(395.).vscroll(true).show(ctx, |ui| {
-            ui.label("Newest matching rule wins. Removing a rule leaves existing stars in place.");
+            ui.label("Topic matches take priority over sender rules. Newer feedback breaks ties. Removing a rule leaves existing stars in place.");
             let rules = &app.session.mailbox.learned_importance.rules;
             if rules.is_empty() {
                 ui.weak("Star a message to teach a rule. Remove a star to teach an exception.");
@@ -239,6 +240,27 @@ impl Trainer {
                         ui.weak(format!("Topic · {}", rule.terms.join(", ")));
                     }
                     ui.label(&rule.reason);
+                    if ui
+                        .small_button("Test on loaded mail")
+                        .on_hover_text("Check up to 40 other messages from this sender locally. No changes or AI calls.")
+                        .clicked()
+                    {
+                        let (matched, checked, conflicts) = super::sample(app, rule);
+                        self.preview = Some((rule.message, app.session.rev(), matched, checked, conflicts));
+                    }
+                    if let Some((id, rev, matched, checked, conflicts)) = self.preview
+                        && id == rule.message
+                        && rev == app.session.rev()
+                    {
+                        if checked == 0 {
+                            ui.weak("No other eligible mail from this sender is loaded.");
+                        } else {
+                            ui.label(format!("Matches {matched} of {checked} samples from this sender."));
+                            if conflicts > 0 {
+                                ui.label(format!("Disagrees with {conflicts} of your manual decisions. Your choices take priority."));
+                            }
+                        }
+                    }
                 });
             }
         });

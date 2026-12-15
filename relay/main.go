@@ -32,6 +32,8 @@ type endpoint struct {
 }
 
 type relay struct {
+	importanceReader string
+
 	android       androidCache
 	documentSlots chan struct{}
 	store         *storage
@@ -604,6 +606,9 @@ func run() error {
 		return err
 	}
 	defer s.close()
+	if *container {
+		s.importanceReader = "/importance-reader"
+	}
 	s.startBackups()
 	server := &http.Server{Addr: *addr, Handler: s, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, WriteTimeout: 4 * time.Minute, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)

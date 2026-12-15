@@ -4,7 +4,8 @@
 //! cannot select a sender or widen a rule to an entire mailbox.
 use crate::{
     ai_privacy,
-    importance_topics::{matches_topic, terms},
+    importance_match::{best, select_terms},
+    importance_topics::ranked_terms,
 };
 use mailcraft_model::{
     FolderKind, Id, Message,
@@ -45,25 +46,49 @@ fn safe(app: &MailApp, m: &Message) -> bool {
 // Prefer the subject; a short subject like "Re: Update" needs the local preview.
 // No extra body fetch, remote comparison, or broad sender match is inferred.
 fn topics(subject: &str, summary: &str) -> Vec<String> {
-    let keywords = terms(subject);
-    if keywords.len() >= 2 { keywords } else { terms(summary) }
+    let mut keywords = ranked_terms(subject);
+    if keywords.len() < 2 {
+        for word in ranked_terms(summary) {
+            if !keywords.contains(&word) {
+                keywords.push(word);
+            }
+        }
+    }
+    keywords
+}
+
+fn authored(text: &str) -> String {
+    text.lines()
+        .take(80)
+        .map(|line| line.chars().take(1400).collect::<String>())
+        .take_while(|line| {
+            let line = line.trim().to_ascii_lowercase();
+            !(line.starts_with('>')
+                || line == "--"
+                || line.contains("original message")
+                || line.contains("forwarded message")
+                || (line.starts_with("on ") && line.ends_with("wrote:")))
+        })
+        .flat_map(|line| line.chars().chain(['\n']).collect::<Vec<_>>())
+        .take(1400)
+        .collect()
+}
+
+pub fn incoming_terms(subject: &str, text: &str) -> Option<Vec<String>> {
+    let subject = subject.chars().take(300).collect::<String>();
+    if contains_message_code(&subject, text) {
+        return None;
+    }
+    Some(topics(&ai_privacy::minimize(&subject), &ai_privacy::minimize(&authored(text))))
 }
 
 fn context(m: &Message) -> Option<(String, String)> {
     let subject = m.subject.chars().take(300).collect::<String>();
     // Never include HTML, filenames, hidden text, addresses or quoted forwarding metadata.
     let text = if m.unfetched {
-        m.list_summary.as_deref().or(m.list_excerpt.as_deref()).unwrap_or_default().chars().take(700).collect()
+        authored(m.list_excerpt.as_deref().filter(|s| !s.trim().is_empty()).or(m.list_summary.as_deref()).unwrap_or_default())
     } else {
-        let shown = m.shown();
-        shown
-            .text
-            .lines()
-            .take(80)
-            .take_while(|l| !l.trim_start().starts_with('>') && !l.contains("Original Message"))
-            .flat_map(|l| l.chars().chain([' ']))
-            .take(1400)
-            .collect::<String>()
+        authored(&m.shown().text)
     };
     if contains_message_code(&subject, &text) {
         return None;
@@ -92,7 +117,7 @@ impl Lesson {
             after: if m.folder == inbox.id { inbox.uid_seen.max(m.uid) } else { inbox.uid_seen },
             sender: m.from.email.trim().to_ascii_lowercase(),
             important,
-            terms: topics(&subject, &summary).into_iter().take(3).collect(),
+            terms: select_terms(&topics(&subject, &summary), &[]),
             ..Default::default()
         };
         Some(Self { rule, opening: app.session.openings(), identity: m.message_id.clone(), subject, summary })
@@ -138,7 +163,7 @@ impl Lesson {
                 let selected: Vec<_> =
                     valid.iter().filter(|term| chosen.iter().any(|v| v.as_str() == Some(term.as_str()))).take(4).cloned().collect();
                 if selected.len() >= 2 {
-                    e.terms = selected
+                    e.terms = select_terms(&valid, &selected)
                 }
             }
         }
@@ -160,31 +185,73 @@ impl Lesson {
     }
 }
 
-/// A UID floor captured when learning excludes older pages and historical replays.
-/// Newer, more specific corrections are checked before earlier examples.
+fn local_terms(m: &Message) -> Option<Vec<String>> {
+    let (subject, summary) = context(m)?;
+    Some(topics(&subject, &summary))
+}
+
+// Only examine currently loaded, eligible messages. Older examples are
+// evidence for the owner, never a request to backfill or modify them.
+pub fn sample(app: &MailApp, rule: &Example) -> (usize, usize, usize) {
+    let mb = &app.session.mailbox;
+    let mut matches = 0;
+    let mut checked = 0;
+    let mut conflicts = 0;
+    // Spread the sample over time so one burst of mail doesn't dominate it.
+    let mut pool: Vec<_> = mb
+        .messages
+        .values()
+        .filter(|m| m.id != rule.message && m.account == rule.account && m.from.email.trim().eq_ignore_ascii_case(&rule.sender) && safe(app, m))
+        .collect();
+    pool.sort_unstable_by_key(|m| (m.received, m.date, m.id));
+    let count = pool.len().min(40);
+    for i in 0..count {
+        let Some(m) = pool.get(i * (pool.len() - 1) / count.saturating_sub(1).max(1)) else { continue };
+        let Some(words) = local_terms(m) else { continue };
+        if !rule.sender_only && words.len() < 2 {
+            continue;
+        }
+        checked += 1;
+        if best(&words, std::iter::once(((), rule.sender_only, rule.terms.as_slice()))).is_some() {
+            matches += 1;
+            if mb.learned_importance.marks.get(&m.id).is_some_and(|v| v.manual && v.important != rule.important) {
+                conflicts += 1;
+            }
+        }
+    }
+    (matches, checked, conflicts)
+}
+
 pub fn arrival(app: &mut MailApp, id: Id, epoch: u32, uid: u32) -> bool {
+    apply_arrival(app, id, epoch, uid, None)
+}
+
+pub fn apply_arrival(app: &mut MailApp, id: Id, epoch: u32, uid: u32, observed: Option<&[String]>) -> bool {
     let mb = &app.session.mailbox;
     let state = &mb.learned_importance;
     if epoch == 0 || uid == 0 || state.rules.is_empty() || state.marks.contains_key(&id) {
         return false;
     }
     let Some(m) = mb.message(id) else { return false };
-    let applies = |e: &&Example| e.epoch == epoch && e.account == m.account && uid > e.after && e.sender.eq_ignore_ascii_case(m.from.email.trim());
-    let mut rules = state.rules.iter().take(MAX_RULES).filter(applies).peekable();
-    if rules.peek().is_none() || !safe(app, m) {
+    let mut rules = state
+        .rules
+        .iter()
+        .take(MAX_RULES)
+        .filter(|e| e.epoch == epoch && e.account == m.account && uid > e.after && e.sender.eq_ignore_ascii_case(m.from.email.trim()))
+        .peekable();
+    if rules.peek().is_none() || !safe(app, m) || contains_code(&m.subject) {
         return false;
     }
-    let subject = m.subject.chars().take(300).collect::<String>();
-    if contains_code(&subject) {
-        return false;
-    }
-    let mut incoming = terms(&ai_privacy::minimize(&subject));
-    if incoming.len() < 2
-        && let Some((_, summary)) = context(m)
-    {
-        incoming = terms(&summary);
-    }
-    let Some(rule) = rules.find(|e| e.sender_only || ((2..=8).contains(&e.terms.len()) && matches_topic(&e.terms, &incoming))).cloned() else {
+    let local;
+    let incoming = match observed {
+        Some(words) => words,
+        None => {
+            let Some(words) = local_terms(m) else { return false };
+            local = words;
+            &local
+        }
+    };
+    let Some(rule) = best(incoming, rules.map(|r| (r, r.sender_only, r.terms.as_slice()))).cloned() else {
         return false;
     };
     app.session.mailbox.learned_importance.apply(id, &rule)

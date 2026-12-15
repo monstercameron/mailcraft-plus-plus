@@ -704,7 +704,14 @@ enum SecretExpect {
 }
 
 /// Extracts a bounded, deterministic, normalized list of topic concept terms from email text.
+#[cfg(test)]
 pub fn terms(input: &str) -> Vec<String> {
+    let mut out = ranked_terms(input);
+    out.sort();
+    out
+}
+
+pub fn ranked_terms(input: &str) -> Vec<String> {
     let bounded = truncate_chars(input, MAX_INPUT_CHARS);
     let mut counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut chunk_seen: usize = 0;
@@ -772,9 +779,7 @@ pub fn terms(input: &str) -> Vec<String> {
     let mut ranked: Vec<(String, usize, usize)> = counts.into_iter().map(|(term, (count, first_pos))| (term, count, first_pos)).collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)).then_with(|| a.0.cmp(&b.0)));
     ranked.truncate(MAX_TERMS);
-    let mut selected: Vec<String> = ranked.into_iter().map(|(term, _, _)| term).collect();
-    selected.sort();
-    selected
+    ranked.into_iter().map(|(term, _, _)| term).collect()
 }
 
 /// Checks whether `current` narrowly matches a learned `positive` topic rule.

@@ -39,7 +39,9 @@ enum Screening {
     Review(serde_json::Value),
     Reviewed(spam::Verdict),
 }
-type Decision = (Vec<f64>, Screening);
+// Only normalized terms travel through the optional junk review. A skipped,
+// protected or code-bearing message has no evidence and cannot be promoted.
+type Decision = (Vec<f64>, Screening, Option<Vec<String>>);
 const MAX_REVIEWS: usize = 2;
 struct Scan {
     opening: u64,
@@ -186,6 +188,14 @@ impl CategoryEditor {
     }
 }
 
+fn importance_terms(m: &Message, learn: bool) -> Option<Vec<String>> {
+    if !learn {
+        return None;
+    }
+    let shown = m.shown_text();
+    let sample = shown.chars().take(2400).collect::<String>();
+    crate::learned_importance::incoming_terms(&m.subject, &sample)
+}
 fn text(m: &Message) -> String {
     m.shown_text().split_whitespace().take(500).collect::<Vec<_>>().join(" ").chars().take(2400).collect()
 }
@@ -351,7 +361,13 @@ impl Filter {
         let sender = crate::ai_privacy::sender_domain(&m.from.email);
         let role = crate::ai_privacy::sender_role(&m.from.email);
         let private = !crate::list_summaries::allowed(m);
-        let excerpt = (!m.unfetched && !private).then(|| text(m));
+        let learn = kind == JobKind::Incoming
+            && mb
+                .learned_importance
+                .rules
+                .iter()
+                .any(|r| r.account == account && r.epoch == epoch && uid > r.after && r.sender.eq_ignore_ascii_case(m.from.email.trim()));
+        let excerpt = (!m.unfetched && !private).then(|| (text(m), importance_terms(m, learn)));
         let identity = m.message_id.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let downloading = Arc::new(AtomicBool::new(m.unfetched));
@@ -375,13 +391,13 @@ impl Filter {
         wasm_bindgen_futures::spawn_local(async move {
             let answer: Result<Decision> = async {
                 if private {
-                    return Ok((if rechecking { Vec::new() } else { vec![0.0; labels.len()] }, Screening::Scored(None)));
+                    return Ok((if rechecking { Vec::new() } else { vec![0.0; labels.len()] }, Screening::Scored(None), None));
                 }
                 // With only spam screening enabled, protected senders need no model call or retry.
                 if labels.is_empty() && !check_spam {
-                    return Ok((Vec::new(), Screening::Scored(None)));
+                    return Ok((Vec::new(), Screening::Scored(None), None));
                 }
-                let body = match excerpt {
+                let (body, words) = match excerpt {
                     Some(b) => b,
                     None => {
                         let data = json!({"Email":key,"Validity":epoch,"UID":uid});
@@ -392,13 +408,13 @@ impl Filter {
                                     return Err("Message changed. Sync first.".into());
                                 }
                                 if excluded.matches(&msg) || !crate::list_summaries::allowed(&msg) {
-                                    return Ok((if rechecking { Vec::new() } else { vec![0.0; labels.len()] }, Screening::Scored(None)));
+                                    return Ok((if rechecking { Vec::new() } else { vec![0.0; labels.len()] }, Screening::Scored(None), None));
                                 }
-                                text(&msg)
+                                (text(&msg), importance_terms(&msg, learn))
                             }
                             // An oversized attachment never blocks a header-only decision.
-                            Err(mirror::TOO_LARGE) if rechecking => return Ok((Vec::new(), Screening::Scored(None))),
-                            Err(mirror::TOO_LARGE) => String::new(),
+                            Err(mirror::TOO_LARGE) if rechecking => return Ok((Vec::new(), Screening::Scored(None), None)),
+                            Err(mirror::TOO_LARGE) => (String::new(), None),
                             Err(e) => return Err(e.into()),
                         }
                     }
@@ -406,7 +422,7 @@ impl Filter {
                 downloading.store(false, Ordering::Relaxed);
                 ctx.request_repaint();
                 if mailcraft_ui_egui::reading::contains_message_code(&subject, &body) {
-                    return Ok((if rechecking { Vec::new() } else { vec![0.0; labels.len()] }, Screening::Scored(None)));
+                    return Ok((if rechecking { Vec::new() } else { vec![0.0; labels.len()] }, Screening::Scored(None), None));
                 }
                 // The same minimized state is used for both Jev and optional second opinions.
                 let state = json!({
@@ -442,7 +458,7 @@ impl Filter {
                     }
                 }
                 let screening = if spam::needs_review(spam_score, second_pass) { Screening::Review(state) } else { Screening::Scored(spam_score) };
-                Ok((scores, screening))
+                Ok((scores, screening, words))
             }
             .await;
             let _ = tx.send(answer);
@@ -591,9 +607,9 @@ impl Filter {
                 && spam::eligible(mb, account, job.id)
                 && mb.message(job.id).is_some_and(crate::list_summaries::allowed);
             let answer = match answer {
-                Ok((scores, Screening::Review(state))) if can_review && !app.offline() && crate::web::writer() => {
+                Ok((scores, Screening::Review(state), words)) if can_review && !app.offline() && crate::web::writer() => {
                     if self.active.iter().filter(|j| j.reviewing).count() >= MAX_REVIEWS {
-                        job.waiting = Some((scores, Screening::Review(state)));
+                        job.waiting = Some((scores, Screening::Review(state), words));
                         self.active.push(job);
                         continue;
                     }
@@ -606,16 +622,17 @@ impl Filter {
                     wasm_bindgen_futures::spawn_local(async move {
                         let reply = crate::assistant::review_junk(&wake, spam::prompt(&state), stop).await;
                         let verdict = spam::verdict(reply.as_deref().map_err(|e| *e));
-                        let _ = tx.send(Ok((scores, Screening::Reviewed(verdict))));
+                        let _ = tx.send(Ok((scores, Screening::Reviewed(verdict), words)));
                         wake.request_repaint();
                     });
                     continue;
                 }
                 other => other,
             };
-            let cleared = matches!(&answer, Ok((_, Screening::Scored(Some(score)))) if *score < spam::REVIEW_FROM)
-                || matches!(&answer, Ok((_, Screening::Reviewed(spam::Verdict::Legitimate)))) && can_review;
-            let result = answer.and_then(|(scores, screening)| {
+            let cleared = matches!(&answer, Ok((_, Screening::Scored(Some(score)),_)) if *score < spam::REVIEW_FROM)
+                || matches!(&answer, Ok((_, Screening::Reviewed(spam::Verdict::Legitimate), _))) && can_review;
+            let mut evidence = None;
+            let result = answer.and_then(|(scores, screening, words)| {
                 if matches!(screening, Screening::Review(_)) || (job.reviewing && !can_review) {
                     return Ok("Review stopped. Left in Inbox.".to_string());
                 }
@@ -652,6 +669,9 @@ impl Filter {
                     self.junk += 1;
                     return Ok("Likely spam → Junk Email".to_string());
                 }
+                if !app.ui.neural_spam || cleared {
+                    evidence = words;
+                }
                 neural::apply(&mut app.session, account, job.id, &job.labels, &scores)
             });
             match result {
@@ -674,7 +694,11 @@ impl Filter {
                         .message(job.id)
                         .is_some_and(|m| Some(m.folder) == app.session.mailbox.folder_of_kind(account, FolderKind::Junk));
                     // Match after junk review, preserving the original UID even when filed.
-                    if job.kind == JobKind::Incoming && !moved_to_junk && crate::learned_importance::arrival(app, job.id, job.epoch, job.uid) {
+                    if job.kind == JobKind::Incoming
+                        && !moved_to_junk
+                        && let Some(words) = evidence
+                        && crate::learned_importance::apply_arrival(app, job.id, job.epoch, job.uid, Some(&words))
+                    {
                         changed = true;
                     }
                     let moved_out = app

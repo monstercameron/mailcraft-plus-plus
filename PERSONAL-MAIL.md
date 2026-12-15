@@ -73,6 +73,12 @@ Choose **Filter newest 20** on the first Inbox page for a single batch, or selec
 
 **Suggest categories** scans loaded mail in the current account, including local folders and the current Inbox page. It uses subjects, cached excerpts and available message text. It makes no storage or model requests of its own. It ranks a built-in English topic list by recurring matches, skips names and aliases already present, and requires at least two matching messages. Expand examples, select useful topics, and edit the names and descriptions in **Review**. **Add rules** creates matching local folders and saved MailCraft category rules that Jev uses on subsequent runs. Original messages stay in place.
 
+## Testing importance rules
+
+Right-click **Important** and select **Test on loaded mail**. This checks one rule in isolation against up to 40 other eligible messages from the same account and sender, spread across the dates currently loaded. It skips the teaching example. The match count measures coverage of this sample, not accuracy. A disagreement means a matching message has a manual decision opposite to the rule. Testing changes nothing and never downloads mail. Editing a reason pauses the countdown. Starting another mark before the timer expires leaves the earlier mark on that message only.
+
+The Docker reader can estimate importance for new Gmail headers while the web app is closed. It runs the same local Rust topic matcher on the subject and saved rules for the exact sender. No provider request or mailbox write is made. This provisional view has no body context or Jev verdict. The web app handles full filtering when it returns. Saved decisions take priority. The local Go-only preview shows saved marks. The Android notification grant still sees only an opaque arrival cursor.
+
 ## Locking the screen
 
 On a password-protected server, enter the **Owner password** to open your mail. Use the padlock in the quick access toolbar to lock this browser without closing the tab. Tabs in the same browser profile share the cookie. Separately signed-in devices keep their own sessions. Go revokes the locked session, cancels its active tunnels and expires the cookie. Gmail background sync can continue on the server.

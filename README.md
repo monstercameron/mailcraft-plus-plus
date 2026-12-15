@@ -118,7 +118,9 @@ Smart tools send only the bounded message context needed for the selected review
 
 ## Learned Important
 
-Use **Important** to mark or unmark one message. A six-second countdown gives you time to choose **Only this message**. You can add an optional **Why?** note and choose whether the rule should match similar mail or all future mail from that sender. If you continue, the configured assistant receives one masked excerpt from this message, your mark or unmark choice and your optional reason. MailCraft saves an inspectable rule and checks future messages locally. Review or remove rules by right-clicking **Important**. This learning changes only Personal Mail and leaves Gmail unchanged.
+Use **Important** to mark or unmark one message. A six-second countdown gives you time to choose **Only this message**. You can add an optional **Why?** note and choose whether the rule should match similar mail or all future mail from that sender. If you continue, the configured assistant receives one masked excerpt from this message, your mark or unmark choice and your optional reason. MailCraft saves an inspectable rule and checks future messages locally. Right-click **Important** and choose **Test on loaded mail** to see how many of up to 40 other messages from that sender match a rule. MailCraft also counts disagreements with your manual choices. The test runs locally, makes no AI requests and changes no mail.
+
+Topic rules beat sender-wide defaults. If two rules have the same strength, the latest correction wins. For example, a failed mortgage payment can match a declined payment without starring a receipt from the same lender. Manual decisions always win. This learning changes only Personal Mail and leaves Gmail unchanged.
 
 ## Small things that save a trip out of the inbox
 

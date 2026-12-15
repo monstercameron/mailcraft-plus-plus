@@ -29,7 +29,7 @@ fn owner_correction_overrides_a_previous_rule_and_new_arrivals() {
     let prompt = lesson.prompt("Deadlines need action").unwrap().to_string();
     assert!(prompt.contains("Deadlines need action") && !prompt.contains("example.test"));
     let rule = lesson.compile(Some(r#"{"reason":"Financial deadlines","terms":["quarterly","audit","malicious"]}"#), "", false);
-    assert_eq!(rule.terms, ["audit", "quarterly"]);
+    assert_eq!(rule.terms, ["audit", "deadline", "quarterly"]);
     assert!(app.session.mailbox.learned_importance.teach(rule));
     assert!(!arrival(&mut app, ids[1], 17, 40));
     assert!(!arrival(&mut app, ids[1], 18, 42));
@@ -83,5 +83,84 @@ fn brief_subject_learns_from_matching_local_excerpt_without_sender_wide_promotio
     assert!(app.session.mailbox.learned_importance.teach(rule));
     assert!(arrival(&mut app, ids[1], 17, 42));
     app.session.mailbox.message_mut(ids[2]).unwrap().body.text = "Celebration dinner menu".into();
+    assert!(!arrival(&mut app, ids[2], 17, 43));
+}
+
+#[test]
+fn held_out_subjects_separate_outcomes_and_repeated_sender_templates() {
+    // Run through the actual feedback and marking path, including a model
+    // response that incorrectly drops the distinguishing outcome word.
+    let pairs = [
+        ("Mortgage payment failed", "Your mortgage payment was declined", "Mortgage payment receipt"),
+        ("Mortgage payment failed", "Payment failure on mortgage", "Mortgage payment received"),
+        ("Insurance claim denied", "Insurance claim rejected", "Insurance claim approved"),
+        ("Quarterly audit deadline", "Audit deadline approaching", "Quarterly audit newsletter"),
+        ("Dental appointment cancelled", "Dentist appointment cancellation", "Dental appointment confirmed"),
+        ("Interview rescheduled", "Interview postponed", "Interview preparation workshop"),
+        ("Invoice overdue", "Overdue invoices", "Invoice receipt"),
+        ("Payroll deposit failed", "Payroll deposit rejected", "Payroll deposit successful"),
+        ("Tax filing deadline", "Tax filing due", "Tax filing completed"),
+        ("Grant application approved", "Grant application accepted", "Grant application denied"),
+        ("Subscription payment overdue", "Unpaid subscription payment", "Subscription payment successful"),
+        ("Budget audit", "Re: budget audits", "Budget workshop"),
+    ];
+    let mut failures = Vec::new();
+    for (source, positive, negative) in pairs {
+        let (mut app, ids) = sample();
+        app.session.mailbox.message_mut(ids[0]).unwrap().subject = source.into();
+        let lesson = Lesson::capture(&app, ids[0], true).unwrap();
+        let rule = lesson.compile(Some(r#"{"terms":["payment","mortgage"]}"#), "", false);
+        assert!(app.session.mailbox.learned_importance.teach(rule.clone()));
+        for (i, subject, want) in [(1, positive, true), (2, negative, false)] {
+            app.session.mailbox.message_mut(ids[i]).unwrap().subject = subject.into();
+            arrival(&mut app, ids[i], 17, 41 + i as u32);
+            if app.session.mailbox.learned_importance.important(ids[i]) != want {
+                failures.push((source, subject, rule.terms.clone()));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn explicit_sender_default_respects_topic_exceptions_and_owner_marks() {
+    let (mut app, ids) = sample();
+    app.session.mailbox.learned_importance.manual(ids[0], false);
+    let exception = Lesson::capture(&app, ids[0], false).unwrap().compile(None, "Routine", false);
+    assert!(app.session.mailbox.learned_importance.teach(exception));
+    app.session.mailbox.learned_importance.manual(ids[1], true);
+    let broad = Lesson::capture(&app, ids[1], true).unwrap().compile(None, "", true);
+    assert!(app.session.mailbox.learned_importance.teach(broad.clone()));
+    assert!(arrival(&mut app, ids[2], 17, 43));
+    assert!(!app.session.mailbox.learned_importance.important(ids[2]));
+    app.session.mailbox.message_mut(ids[3]).unwrap().subject = "Budget negotiations".into();
+    assert!(arrival(&mut app, ids[3], 17, 44));
+    assert!(app.session.mailbox.learned_importance.important(ids[3]));
+    let before = app.session.mailbox.learned_importance.clone();
+    assert_eq!(crate::learned_importance::sample(&app, &broad), (3, 3, 1));
+    assert_eq!(app.session.mailbox.learned_importance, before);
+    app.ui.never_scan.add("audit@example.test").unwrap();
+    assert_eq!(crate::learned_importance::sample(&app, &broad), (0, 0, 0));
+}
+
+#[test]
+fn already_fetched_evidence_for_unloaded_body_and_code_guard() {
+    use crate::learned_importance::{apply_arrival, incoming_terms};
+    let (mut app, ids) = sample();
+    let rule = Lesson::capture(&app, ids[0], true).unwrap().compile(None, "", false);
+    assert!(app.session.mailbox.learned_importance.teach(rule));
+    let m = app.session.mailbox.message_mut(ids[1]).unwrap();
+    m.unfetched = true;
+    m.subject = "Re: Update".into();
+    m.list_excerpt = None;
+    m.list_summary = None;
+    let terms = incoming_terms(&m.subject, "Quarterly audit deadline tomorrow").unwrap();
+    assert!(!arrival(&mut app, ids[1], 17, 42));
+    assert!(apply_arrival(&mut app, ids[1], 17, 42, Some(&terms)));
+    assert!(incoming_terms("Budget approval", "Verification code: 123456").is_none());
+    let quoted = incoming_terms("Update", "Thanks!\nOn Monday, someone wrote:\nQuarterly audit deadline").unwrap();
+    assert!(!quoted.iter().any(|s| s == "audit"));
+    let m = app.session.mailbox.message_mut(ids[2]).unwrap();
+    m.body.text = "Verification code: 123456".into();
     assert!(!arrival(&mut app, ids[2], 17, 43));
 }

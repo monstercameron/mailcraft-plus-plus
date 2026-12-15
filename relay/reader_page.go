@@ -68,6 +68,7 @@ type readerMailbox struct {
 	Pending           []struct{ Move, Delete *source }
 	LearnedImportance struct {
 		Marks map[uint64]struct{ Important bool }
+		Rules []readerRule
 	}
 	MailDateReminders []struct {
 		Message   uint64
@@ -155,7 +156,7 @@ func readerExcluded(m *readerMessage, blocked map[string]bool) bool {
 
 // Only release sources present in the latest committed Gmail scan, including
 // a pending local move's original UID. Never serialize the general mailbox.
-func (s *storage) readerPage(ctx context.Context, q readerQuery) (readerPage, int) {
+func (s *storage) readerPage(ctx context.Context, q readerQuery, helper string) (readerPage, int) {
 	p := readerPage{Folders: []string{}, Rows: []readerRow{}}
 	m, blocked, rev, e := s.readerDocs(ctx)
 	if e != nil || len(m.Accounts) != 1 || m.Accounts[0].Email == "" {
@@ -167,7 +168,7 @@ func (s *storage) readerPage(ctx context.Context, q readerQuery) (readerPage, in
 	if e != nil {
 		return p, 503
 	}
-	p.Snapshot = fingerprint([]byte("reader-v1/" + rev + "/" + key + "/" + idx.revision))
+	p.Snapshot = fingerprint([]byte("reader-v1-importance/" + rev + "/" + key + "/" + idx.revision))
 	if q.Snapshot != "" && q.Snapshot != p.Snapshot {
 		return p, 409
 	}
@@ -233,6 +234,7 @@ func (s *storage) readerPage(ctx context.Context, q readerQuery) (readerPage, in
 	}
 	search := strings.ToLower(strings.TrimSpace(q.Query))
 	var rows []readerRow
+	batch := newImportanceBatch(m.LearnedImportance.Rules, account.ID, idx.Validity)
 	for _, src := range idx.Rows {
 		if ctx.Err() != nil {
 			return p, 503
@@ -291,10 +293,6 @@ func (s *storage) readerPage(ctx context.Context, q readerQuery) (readerPage, in
 			if msg.Folder != inbox {
 				continue
 			}
-		case "important":
-			if !r.Important {
-				continue
-			}
 		case "codes":
 			if r.Excluded || r.Date < now.Unix()-3600 || r.Date > now.Unix()+300 {
 				continue
@@ -308,10 +306,27 @@ func (s *storage) readerPage(ctx context.Context, q readerQuery) (readerPage, in
 				r.Body = readerClip(msg.Body.Text, 128<<10)
 			}
 		}
+		// For arrivals not yet loaded by the web client, estimate priority
+		// from the subject alone. A saved mark (including false) always wins.
+		if helper != "" && !known && !r.Excluded && !r.Important && len(msg.Subject) <= 1024 {
+			batch.add(len(rows), uid, msg.From.Email, msg.Subject, src)
+		}
 		rows = append(rows, r)
 	}
 	if q.View == "detail" && len(rows) != 1 {
 		return p, 404
+	}
+	if !batch.apply(ctx, helper, rows) {
+		return p, 503
+	}
+	if q.View == "important" {
+		selected := rows[:0]
+		for _, row := range rows {
+			if row.Important {
+				selected = append(selected, row)
+			}
+		}
+		rows = selected
 	}
 	sort.SliceStable(rows, func(i, j int) bool {
 		a, b := rows[i], rows[j]

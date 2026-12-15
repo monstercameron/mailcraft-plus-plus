@@ -140,7 +140,7 @@ func (s *relay) reader(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	stop := context.AfterFunc(entry.ctx, cancel)
 	defer stop()
-	page, status := s.store.readerPage(ctx, q)
+	page, status := s.store.readerPage(ctx, q, s.importanceReader)
 	if status != 200 {
 		w.WriteHeader(status)
 		return

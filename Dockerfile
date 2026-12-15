@@ -28,6 +28,7 @@ COPY apps/mailcraft-web/Cargo.toml apps/mailcraft-web/
 RUN mkdir -p apps/mailcraft-web/src && printf 'fn main() {}\n' > apps/mailcraft-web/src/main.rs && \
     cargo build --locked --target wasm32-unknown-unknown --release -p mailcraft-web
 COPY apps/mailcraft-web apps/mailcraft-web
+RUN rustc --edition=2024 -C opt-level=s -C target-feature=+crt-static -C strip=symbols apps/mailcraft-web/src/importance_reader.rs -o /importance-reader
 RUN touch apps/mailcraft-web/src/main.rs && cd apps/mailcraft-web && trunk build --release --locked
 RUN cargo run --locked --release -p xtask -- web-externalise dist/web && cp LICENSE-MIT dist/web/LICENSE-MIT.txt && cp NOTICE dist/web/NOTICE.txt
 
@@ -39,6 +40,7 @@ WORKDIR /src
 COPY relay/go.* ./
 RUN go mod download
 COPY relay/*.go ./
+COPY --from=web /importance-reader /importance-reader
 RUN CGO_ENABLED=0 go test ./... && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /relay .
 
 RUN mkdir /data && chown 65532:65532 /data && chmod 700 /data
@@ -46,6 +48,7 @@ FROM scratch
 COPY --from=server --chown=65532:65532 /data /data
 COPY --from=server /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=server /relay /relay
+COPY --from=web /importance-reader /importance-reader
 COPY --from=web /src/dist/web /site
 USER 65532:65532
 ENV MAIL_ORIGIN=http://127.0.0.1:8772
