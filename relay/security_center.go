@@ -1061,6 +1061,12 @@ body{
       </ul>
     </section>
 
+    <section class="card" aria-labelledby="gmail-signin-heading">
+      <h2 id="gmail-signin-heading">Gmail sign-in</h2>
+      <p class="lead">Your server encrypts the Google app password so you can sync from other devices. Forgetting it stops background sync. Cached messages stay available.</p>
+      <button type="button" class="btn btn-secondary" id="forget-gmail">Forget Gmail sign-in</button>
+    </section>
+
     {{if .FactorSettings}}<div class="panel-slot" id="factor-settings-slot" data-slot="factors">{{.FactorSettings}}</div>{{end}}
 
     {{if .BackupSettings}}<div class="panel-slot" id="backup-settings-slot" data-slot="backups">{{.BackupSettings}}</div>{{end}}
@@ -1418,6 +1424,23 @@ const securityPanelJS = `(() => {
     }
   }
 
+  const forget = document.getElementById("forget-gmail");
+  if (forget) forget.addEventListener("click", async () => {
+    if (!confirm("Stop Gmail sync and forget the saved app password on this server? Cached messages will stay available.")) return;
+    forget.disabled = true;
+    showError("");
+    try {
+      const headers = {"X-Personal-Mail":"1"};
+      if (currentSessionId) headers["X-Mail-Session"] = currentSessionId;
+      const res = await fetch("/store/gmail-stop", {method:"POST",credentials:"same-origin",cache:"no-store",redirect:"error",headers});
+      if (res.status !== 204) throw new Error();
+      showStatus("Gmail sign-in forgotten. Use Sync Inbox to connect again.");
+    } catch {
+      showError("Could not forget Gmail sign-in. Refresh this page and try again.");
+    } finally {
+      forget.disabled = false;
+    }
+  });
   if (refreshBtn) {
     refreshBtn.addEventListener("click", () => loadSecurityData(true));
   }

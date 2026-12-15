@@ -3033,7 +3033,13 @@ pub fn show(app: &mut MailApp, ctx: &egui::Context) {
                 let room = egui::Margin::from(ui.spacing().button_padding);
                 let resp = crate::secret_field::field(ui, password, shown, watch, room, |edit| edit);
                 crate::text_menu::hold(&resp);
-                ui.label(egui::RichText::new(tl!("Your password stays in memory for this session.")).color(t.text_dim).size(11.0));
+                let hint =
+                    if !*outgoing && app.services.relay_login.is_some_and(|supported| app.session.mailbox.account(*account).is_some_and(supported)) {
+                        "After Gmail accepts it, your server saves this password encrypted for your other devices."
+                    } else {
+                        tl!("Your password stays in memory for this session.")
+                    };
+                ui.label(egui::RichText::new(hint).color(t.text_dim).size(11.0));
                 let ready = !password.is_empty();
                 #[cfg(target_arch = "wasm32")]
                 let ready = ready && (!gmail || crate::google_password::valid(password));

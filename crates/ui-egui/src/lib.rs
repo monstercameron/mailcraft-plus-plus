@@ -657,6 +657,8 @@ pub struct Services {
     /// it by hand can sign in with Google, and anyone else gets Google's "Access blocked" page: so
     /// a new Gmail account starts on an app password, Google sign-in second with how to join.
     pub google_testers_only: bool,
+    /// An authenticated web relay can sync this account without a local credential.
+    pub relay_login: Option<fn(&mailcraft_model::Account) -> bool>,
     /// Desktop: whether the system plays animations (Windows' Animation effects), for
     /// File › Options › Animations › Use system setting (#1183). `None` where the system says
     /// nothing MailCraft reads: animations then play unless the owner turns them off.
@@ -5039,7 +5041,15 @@ impl MailApp {
             {
                 self.passwords.insert(account, pw);
             }
-            let Some(password) = self.passwords.get(&account).cloned() else {
+            let via_relay = self.services.relay_login.is_some_and(|supported| supported(&request.account));
+            let password = if via_relay {
+                // Hand a freshly typed password to the relay once. Empty means
+                // use the server-side sign-in, never a synthetic password.
+                Some(self.passwords.remove(&account).unwrap_or_default())
+            } else {
+                self.passwords.get(&account).cloned()
+            };
+            let Some(password) = password else {
                 let dialog = dialogs::Dialog::open("password", self, &json!({"account": account}));
                 self.set_dialog(dialog);
                 return Ok(json!({"pending": "password"}));
@@ -5345,7 +5355,9 @@ impl MailApp {
         } else {
             // (The outgoing server's own sign-in, #1089, is never needed: a quiet run without its
             // password brings the mail in and leaves the Outbox for the owner's Send/Receive.)
-            self.passwords.contains_key(&account) || self.remembered("password", account).is_some()
+            self.services.relay_login.is_some_and(|supported| supported(a))
+                || self.passwords.contains_key(&account)
+                || self.remembered("password", account).is_some()
         }
     }
 
@@ -6429,7 +6441,15 @@ impl MailApp {
             self.graph_switch_after_sync(account, !totals.failed() && !totals.stopped);
             // (Not after the owner stopped the run.)
             if refused && !retried && !called_off && !totals.stopped {
-                self.retry_refused_token(account, quiet);
+                if !quiet
+                    && self.dialog.is_none()
+                    && self.services.relay_login.is_some_and(|supported| self.session.mailbox.account(account).is_some_and(supported))
+                {
+                    let dialog = dialogs::Dialog::open("password", self, &json!({"account":account}));
+                    self.set_dialog(dialog);
+                } else {
+                    self.retry_refused_token(account, quiet);
+                }
             }
             return;
         }

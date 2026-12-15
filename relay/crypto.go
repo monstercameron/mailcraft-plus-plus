@@ -118,6 +118,9 @@ func protect(db *sql.DB, key []byte) (*storage, error) {
 	if _, err = tx.Exec("CREATE TABLE IF NOT EXISTS gmail(id TEXT PRIMARY KEY,content BLOB NOT NULL) WITHOUT ROWID"); err != nil {
 		return nil, err
 	}
+	if _, err = tx.Exec("CREATE TABLE IF NOT EXISTS gmail_signin(id INTEGER PRIMARY KEY CHECK(id=1),content BLOB NOT NULL)"); err != nil {
+		return nil, err
+	}
 	if _, err = tx.Exec(attachmentSchema); err != nil {
 		return nil, err
 	}

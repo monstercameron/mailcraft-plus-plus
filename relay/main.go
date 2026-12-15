@@ -238,6 +238,9 @@ func (s *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.Set("X-Mail-Storage", "aes-gcm-v1")
+		if s.rememberGmail() {
+			h.Set("X-Mail-Gmail-Login", "relay")
+		}
 		if s.receiveOnly {
 			h.Set("X-Mail-Receive-Only", "1")
 		}
@@ -615,6 +618,7 @@ func run() error {
 	defer stop()
 	go func() { <-ctx.Done(); _ = server.Close() }()
 	s.log().startup(s.llm.address != "", s.jev.address != "", s.receiveOnly)
+	s.resumeGmail()
 	return server.ListenAndServe()
 }
 func main() {

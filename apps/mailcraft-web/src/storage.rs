@@ -32,6 +32,7 @@ struct Doc {
 }
 thread_local! {
     static RECEIVE_ONLY:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};
+    static RELAY_LOGIN:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};
     static GMAIL_API:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};
     static TOTAL:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
     static RESCAN:RefCell<Option<Text>>=const {RefCell::new(None)};
@@ -41,6 +42,9 @@ thread_local! {
 type Slot = &'static std::thread::LocalKey<RefCell<Doc>>;
 fn slot(path: &str) -> Slot {
     if path == MAIL { &MAILBOX } else { &PREFS }
+}
+pub fn relay_login() -> bool {
+    RELAY_LOGIN.get() && (receive_only() || gmail_api())
 }
 pub fn gmail_api() -> bool {
     GMAIL_API.with(std::cell::Cell::get)
@@ -162,6 +166,7 @@ async fn exchange(path: &str, patch: Option<(&str, &str, &str)>) -> Result<(Stri
         return Err("Encrypted server unavailable · reopen Personal Mail");
     }
     RECEIVE_ONLY.with(|flag| flag.set(r.headers().get("X-Mail-Receive-Only").ok().flatten().as_deref() == Some("1")));
+    RELAY_LOGIN.set(r.headers().get("X-Mail-Gmail-Login").ok().flatten().as_deref() == Some("relay"));
     GMAIL_API.with(|flag| flag.set(r.headers().get("X-Mail-Gmail-API").ok().flatten().as_deref() == Some("1")));
     match r.status() {
         412 => return Err(CONFLICT),

@@ -46,6 +46,7 @@ type progress struct {
 	Total, Headers, Stored, Large int
 }
 type gmailSync struct {
+	signin       sync.Mutex
 	events       cacheEvents
 	mu           sync.Mutex
 	run          *worker
@@ -186,6 +187,10 @@ func (s *storage) getMail(id string) ([]byte, error) {
 }
 
 func (s *relay) connect(ctx context.Context, auth login) (*imapclient.Client, *imap.SelectData, error) {
+	return s.openGmailInbox(ctx, auth, true)
+}
+
+func (s *relay) openGmailInbox(ctx context.Context, auth login, readOnly bool) (*imapclient.Client, *imap.SelectData, error) {
 	conn, err := s.mailDial(ctx, s.imap)
 	if err != nil {
 		return nil, nil, err
@@ -209,12 +214,14 @@ func (s *relay) connect(ctx context.Context, auth login) (*imapclient.Client, *i
 			return nil, nil, context.DeadlineExceeded
 		}
 		var status *imap.Error
-		if errors.As(err, &status) && status.Type == imap.StatusResponseTypeNo {
+		// Throttling and service outages may also use NO. Neither proves
+		// that the saved app password is invalid.
+		if errors.As(err, &status) && status.Type == imap.StatusResponseTypeNo && (status.Code == imap.ResponseCodeAuthenticationFailed || status.Code == imap.ResponseCodeExpired) {
 			return nil, nil, errLogin
 		}
 		return nil, nil, err
 	}
-	sel, err := c.Select("INBOX", &imap.SelectOptions{ReadOnly: true}).Wait()
+	sel, err := c.Select("INBOX", &imap.SelectOptions{ReadOnly: readOnly}).Wait()
 	if err != nil || sel.UIDValidity == 0 || sel.NumMessages > 100000 {
 		c.Close()
 		if err != nil && timedOut.Load() && ctx.Err() == nil {
@@ -508,6 +515,7 @@ func (s *relay) background(w *worker) {
 		refused := errors.Is(err, errLogin)
 		if refused {
 			stopReason = "auth_refused"
+			s.rejectGmail(w.auth)
 			s.log().syncFailed(err, 0, true)
 		} else {
 			s.log().syncFailed(err, retry, false)
@@ -560,8 +568,18 @@ func (s *relay) gmailAPI(out http.ResponseWriter, r *http.Request, key string) {
 		return
 	}
 	if key == "gmail-stop" {
+		g.signin.Lock()
+		defer g.signin.Unlock()
 		g.stop()
+		if _, err := s.store.db.Exec("DELETE FROM gmail_signin"); err != nil {
+			bad(503)
+			return
+		}
 		bad(204)
+		return
+	}
+	if key == "gmail-prepare" {
+		s.prepareGmail(out, r)
 		return
 	}
 	var req struct {
@@ -635,12 +653,20 @@ func (s *relay) gmailAPI(out http.ResponseWriter, r *http.Request, key string) {
 		}
 		s.store.writeIndex(r.Context(), out, &idx, req.Page, req.Email, req.KnownUIDs)
 	case "gmail-start":
-		if len(req.Password) != 16 || strings.ContainsAny(req.Password, "\x00\r\n") {
+		if req.Password != "" && (len(req.Password) != 16 || strings.ContainsAny(req.Password, "\x00\r\n")) {
 			s.log().gmailStartRejected("invalid_input")
 			bad(400)
 			return
 		}
-		w, ticket := s.startGmail(login{req.Email, req.Password})
+		g.signin.Lock()
+		auth, status := s.resolveGmail(login{req.Email, req.Password})
+		if status != 200 {
+			g.signin.Unlock()
+			bad(status)
+			return
+		}
+		w, ticket := s.startGmail(auth)
+		g.signin.Unlock()
 		timer := time.NewTimer(s.gmail.getStartTimeout())
 		defer timer.Stop()
 		select {
@@ -658,9 +684,22 @@ func (s *relay) gmailAPI(out http.ResponseWriter, r *http.Request, key string) {
 			return
 		}
 		if ticket.value == nil {
+			if p, _ := w.status(); p.State == "Sign in again" && s.rememberGmail() {
+				bad(422)
+				return
+			}
 			s.log().gmailStartFailed("scan_failed")
 			bad(503)
 			return
+		}
+		if req.Password != "" && s.rememberGmail() {
+			g.signin.Lock()
+			err := s.saveCurrentGmail(w)
+			g.signin.Unlock()
+			if err != nil {
+				bad(503)
+				return
+			}
 		}
 		s.store.writeIndex(r.Context(), out, ticket.value, req.Page, req.Email, req.KnownUIDs)
 	case "gmail-attachments", "gmail-message":

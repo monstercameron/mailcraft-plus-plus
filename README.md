@@ -207,7 +207,7 @@ You need Linux with rootful Docker Engine, Compose, OpenSSL and permission to us
 
 Open the [sample inbox](http://127.0.0.1:8772/?sample) first. You can explore the interface using invented messages without entering an account or provider key. The default port accepts local connections without a password. Use it only on a trusted machine.
 
-For your own mail, open [Personal Mail](http://127.0.0.1:8772/), choose **Connect Gmail**, enter your primary address and a [Google app password](https://myaccount.google.com/apppasswords), then choose **Sync Inbox**. The app password stays in process memory. A server restart requires a new sign-in. The status bar shows the running version.
+For your own mail, open [Personal Mail](http://127.0.0.1:8772/), choose **Connect Gmail**, enter your primary address and a [Google app password](https://myaccount.google.com/apppasswords), then choose **Sync Inbox**. On a password-protected relay, Go encrypts your verified app password and resumes syncing after a restart. When using Gmail API sending or receive-only mode, sign in to MailCraft on another device to use that connection. Choose **Security → Forget Gmail sign-in** to disconnect. Unprotected local previews keep the password in memory only. The status bar shows the running version.
 
 **On subsequent starts**, run `docker compose up -d`. Back up the data volume and its key separately. Replacing the key makes the existing database unreadable.
 

@@ -47,6 +47,7 @@ pub(crate) async fn request(path: &str, body: Option<Value>, cancel: Arc<AtomicB
     match resp.status() {
         200 => crate::fetch::body(&resp, limit).await.map_err(|_| LOST),
         204 => Ok(Vec::new()),
+        428 | 422 if matches!(path, "/store/gmail-prepare" | "/store/gmail-start") => Err(crate::relay::AUTH),
         429 => Err("Rate limit reached. Try again later."),
         502 | 503 if path == "/tunnel/jev" => Err("TypeSafe is unavailable. Check Jev on the relay."),
         507 if path == "/store/gmail-attachments" => Err("Attachment storage is full. The original message is still available in Gmail."),
@@ -96,7 +97,9 @@ pub async fn index(req: &SyncRequest, start: bool, cancel: Arc<AtomicBool>) -> R
         if !req.access_token.is_empty() {
             return Err("Use a Gmail app password for background sync.");
         }
-        data["Password"] = Value::String(req.password.split_whitespace().collect());
+        if !crate::relay::uses_saved_login(&req.account) && !req.password.is_empty() {
+            data["Password"] = Value::String(req.password.split_whitespace().collect());
+        }
         "/store/gmail-start"
     } else {
         "/store/gmail-index"

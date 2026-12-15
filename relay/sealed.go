@@ -585,6 +585,7 @@ func (s *relay) unlockSealed(password string) error {
 
 	s.prepareBackups(st.dbPath, secrets.mailKey)
 	st.unlocked.Store(true)
+	s.resumeGmail()
 	s.startBackups()
 	return nil
 }

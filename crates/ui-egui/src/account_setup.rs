@@ -2529,7 +2529,12 @@ impl AccountSetup {
                     if google_password && !self.password.0.is_empty() && !crate::google_password::valid(&self.password.0) {
                         note(ui, tl!("Paste all 16 characters from Google. Spaces between groups are fine."), t.orange);
                     }
-                    note(ui, kept_where(app), t.text_dim);
+                    let hint = if google_password && app.services.relay_login.is_some() {
+                        "On a protected relay, Sync Inbox saves your verified app password encrypted on the server."
+                    } else {
+                        kept_where(app)
+                    };
+                    note(ui, hint, t.text_dim);
                 } else {
                     note(ui, tl!("This build can't connect to mail servers. The account can still be added."), t.text_dim);
                 }
