@@ -4,7 +4,38 @@
 
 We built **Personal Mail** on [MailCraft](https://github.com/UCSLabs/mailcraft). It's a self-hosted web app for one Gmail account. **TypeSafe Jev** sorts incoming mail using categories you define. **GPT-6 Luna** writes two-line summaries, helps with replies and gives questionable junk a second look. You can use the inbox with both switched off.
 
-[Run it locally](#try-it-locally) · [Explore Smart tools](#ask-25-focused-questions-about-your-mail) · [See what changed](#what-we-changed-in-mailcraft) · [Check what goes to each model](#what-leaves-the-server) · [Deploy with Docker](#deploy-on-your-own-host) · [Version 0.5.0](VERSION)
+[Run it locally](#try-it-locally) · [Explore Smart tools](#ask-25-focused-questions-about-your-mail) · [See what changed](#what-we-changed-in-mailcraft) · [Check what goes to each model](#what-leaves-the-server) · [Deploy with Docker](#deploy-on-your-own-host) · [Version 0.6.0](VERSION)
+
+## Desktop and Android
+
+A supplier changes a quote. On desktop, the summary shows the new price and the reading pane offers to add the cutoff to your calendar. On Android, the same example appears under **Urgent deadlines**. All screenshots use fictional messages, addresses and codes. Select an image to see it full size.
+
+[![Personal Mail on desktop with an important message, a saved summary and a calendar suggestion](docs/personal-mail/desktop-inbox.jpg)](docs/personal-mail/desktop-inbox.jpg)
+
+### Android reader
+
+The [native Android reader](apps/mailcraft-personal/README.md) is a read-only preview for the Personal Mail Go relay. Read important mail, check a deadline, search across filed mail or copy a recent code. Switching away locks the reader. These screens were rendered by Jetpack Compose on an ARM64 emulator.
+
+| Inbox and deadlines | Summary and original | Search | Verification codes |
+|:---:|:---:|:---:|:---:|
+| [![Inbox with urgent deadlines and recent codes](docs/personal-mail/android-inbox.png)](docs/personal-mail/android-inbox.png) | [![Dark reading pane with a deadline and the saved summary](docs/personal-mail/android-detail.png)](docs/personal-mail/android-detail.png) | [![Searching for Harbor returns a message and a matching code](docs/personal-mail/android-search.png)](docs/personal-mail/android-search.png) | [![Codes list with age, source and Copy buttons](docs/personal-mail/android-codes.png)](docs/personal-mail/android-codes.png) |
+
+### Desktop tools
+
+| Neural Mail Filter | Smart tools |
+|:---:|:---:|
+| [![Category totals, destination folders and spam controls](docs/personal-mail/desktop-filter.jpg)](docs/personal-mail/desktop-filter.jpg) | [![Smart tools showing masked excerpts for review before sharing](docs/personal-mail/desktop-smart-tools.jpg)](docs/personal-mail/desktop-smart-tools.jpg) |
+
+<details>
+<summary>Native desktop app · Mail and Calendar in light mode</summary>
+
+The original MailCraft desktop client has its own account setup. The Personal Mail browser app and Android reader use the Go relay.
+
+| Mail | Calendar |
+|:---:|:---:|
+| [![Native desktop mail with folders, message list and reading pane](docs/images/mail-light.png)](docs/images/mail-light.png) | [![Native desktop calendar in week view](docs/images/calendar-week.png)](docs/images/calendar-week.png) |
+
+</details>
 
 ## See the deadline before you open the email
 

@@ -1,0 +1,110 @@
+// SPDX-FileCopyrightText: MailCraft contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+package work.mailcraft.personal
+
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Intent
+import android.security.NetworkSecurityPolicy
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.*
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class ReaderTest {
+    private val inst=InstrumentationRegistry.getInstrumentation()
+    private val device=UiDevice.getInstance(inst)
+    private val context=inst.targetContext
+    private val fixture="sample-only-reader-fixture"
+    private fun show(selector:BySelector):UiObject2 =
+        device.wait(Until.findObject(selector),10000L) ?: throw AssertionError("Missing $selector")
+    private fun start() {
+        context.startActivity(Intent(context,MainActivity::class.java).addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+        show(By.text("Unlock"))
+    }
+    private fun signIn() {
+        show(By.clazz("android.widget.EditText")).text=fixture
+        show(By.text("Unlock").enabled(true)).click()
+        show(By.text("MailCraft++"))
+        show(By.descContains("Revised vendor quote"))
+    }
+
+    @Test fun readPrioritySearchAndLock(){
+        start()
+        signIn()
+        show(By.text("Important")).click()
+        show(By.text("1 important"))
+        show(By.descContains("Revised vendor quote")).click()
+        show(By.text("SUMMARY"))
+        show(By.textContains("Confirm the budget"))
+        show(By.textContains("Please review the revised invoice"))
+        show(By.desc("Back")).click()
+        show(By.desc("Search")).click()
+        show(By.clazz("android.widget.EditText")).text="Travel receipt"
+        show(By.descContains("Travel receipt")).click()
+        show(By.textContains("Flight confirmation"))
+        show(By.desc("Back")).click()
+        show(By.desc("Folders")).click()
+        show(By.text("PRIVATE FOLDERS"))
+        show(By.text("Travel")).click()
+        show(By.descContains("Travel receipt"))
+        show(By.text("Lock")).click()
+        show(By.text("Unlock"))
+        assertFalse(device.hasObject(By.descContains("Travel receipt")))
+    }
+
+    @Test fun codeCopyAndBackground(){
+        start()
+        signIn()
+        show(By.desc("Codes")).click()
+        show(By.text("1 recent code"))
+        show(By.descContains("Copy verification code for ")).click()
+        show(By.text("Code copied"))
+        val cm=context.getSystemService(ClipboardManager::class.java)
+        assertTrue(cm?.primaryClipDescription?.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE)==true)
+        assertTrue(cm?.primaryClip?.getItemAt(0)?.text?.toString()=="003971")
+        cm?.clearPrimaryClip()
+        assertFalse(device.hasObject(By.textContains("812934")))
+        device.pressHome()
+        device.wait(Until.gone(By.text("1 recent code")),5000)
+        context.startActivity(Intent(context,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        show(By.text("Unlock"))
+        assertFalse(device.hasObject(By.text("1 recent code")))
+    }
+
+    @Test fun liveReaderContract(){
+        assertEquals("https://localhost:18443",BuildConfig.ORIGIN)
+        assertFalse(NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted("localhost"))
+        assertFalse(NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted("example.org"))
+        assertEquals(0, context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_ALLOW_BACKUP)
+        val denied=runCatching { Relay.login("synthetic-invalid","") }.exceptionOrNull()
+        assertTrue("Invalid login must be rejected",denied is RelayError && denied.status==401)
+        val token=Relay.login(fixture,"")
+        try {
+            val first=Relay.page(token,"inbox")
+            assertEquals(30,first.rows.size)
+            assertEquals(30,first.next)
+            assertTrue(first.rows.first().important && first.rows.first().due.isNotEmpty())
+            val exempt=first.rows.first{it.subject=="Private appointment"}
+            assertTrue(exempt.excluded && exempt.summary.isEmpty() && exempt.code.isEmpty())
+            val next=Relay.page(token,"inbox",snapshot=first.snapshot,offset=first.next)
+            assertEquals(12,next.rows.size)
+            assertFalse(next.rows.any{row->first.rows.any{it.id==row.id}})
+            val stale=runCatching{Relay.page(token,"inbox",snapshot="a".repeat(64),offset=first.next)}.exceptionOrNull()
+            assertTrue(stale is RelayError && stale.status==409)
+            assertEquals(3,Relay.page(token,"unread").rows.size)
+            assertEquals(1,Relay.page(token,"important").rows.size)
+            assertEquals(1,Relay.page(token,"folder",folder="Travel").rows.size)
+            assertTrue(Relay.page(token,"search",query="Removed from Gmail").rows.isEmpty())
+            val code=Relay.page(token,"codes").rows.single{it.code.isNotEmpty()}
+            assertTrue(code.code=="003971")
+            assertTrue(Relay.page(token,"detail",id=code.id,snapshot=first.snapshot).rows.single().body.contains("003 971"))
+        } finally {Relay.logout(token)}
+        val locked=runCatching{Relay.status(token)}.exceptionOrNull()
+        assertTrue(locked is RelayError && locked.status==401)
+    }
+}

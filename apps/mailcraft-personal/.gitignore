@@ -1,0 +1,7 @@
+/.gradle/
+/.kotlin/
+/build/
+/local.properties
+/src/main/jniLibs/
+/src/debug/res/raw/
+/core/target/

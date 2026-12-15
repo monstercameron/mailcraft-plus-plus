@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Push-only progress channel. Coalesce status while the browser is backgrounded.
 use super::mirror::Status;

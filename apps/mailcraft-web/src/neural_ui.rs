@@ -187,18 +187,7 @@ impl CategoryEditor {
 }
 
 fn text(m: &Message) -> String {
-    m.body
-        .html
-        .as_deref()
-        .map(|html| mailcraft_html::quote_to_text(&mailcraft_html::quotable(html)))
-        .unwrap_or_else(|| m.body.text.clone())
-        .split_whitespace()
-        .take(500)
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(2400)
-        .collect()
+    m.shown_text().split_whitespace().take(500).collect::<Vec<_>>().join(" ").chars().take(2400).collect()
 }
 impl Filter {
     pub fn wake_arrivals(&mut self) {

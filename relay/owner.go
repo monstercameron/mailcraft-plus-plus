@@ -22,6 +22,7 @@ const (
 )
 
 type ownerSession struct {
+	readerOnly      bool
 	channel         *privateChannel
 	started         time.Time
 	label           string
@@ -167,13 +168,22 @@ func (s *relay) issueOwnerSession(w http.ResponseWriter, r *http.Request, key [3
 	rand.Read(token[:])
 	rand.Read(id[:])
 	value := hex.EncodeToString(token[:])
+	readerOnly := r.URL.Path == readerLogin
 	digest := sha256.Sum256([]byte(value))
+	if readerOnly {
+		digest = readerDigest(value)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
-	entry := &ownerSession{label: deviceLabel(r), started: now, id: hex.EncodeToString(id[:]), until: now.Add(sessionIdle), hardStop: now.Add(sessionLifetime), ctx: ctx, cancel: cancel}
+	entry := &ownerSession{readerOnly: readerOnly, label: deviceLabel(r), started: now, id: hex.EncodeToString(id[:]), until: now.Add(sessionIdle), hardStop: now.Add(sessionLifetime), ctx: ctx, cancel: cancel}
 	a.active[digest] = entry
 	a.schedule(digest, entry)
 	a.mu.Unlock()
 	s.recordSecurity("login-"+method, r)
+	if readerOnly {
+		w.Header().Set("X-Reader-Token", value)
+		w.WriteHeader(204)
+		return
+	}
 	http.SetCookie(w, s.cookie(value))
 	if form {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -218,7 +228,7 @@ func (s *relay) authorize(w http.ResponseWriter, r *http.Request) (valid, handle
 		entry = nil
 	}
 	if s.verifier != nil {
-		valid = entry != nil
+		valid = entry != nil && !entry.readerOnly
 		if valid {
 			lifetime = entry.ctx
 		}

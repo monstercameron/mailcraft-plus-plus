@@ -5203,6 +5203,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
+name = "personal-reader"
+version = "0.18.0"
+dependencies = [
+ "base64 0.23.1",
+ "jni",
+ "mailcraft-mime-model",
+ "mailcraft-model",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "petgraph"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

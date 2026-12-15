@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Explicit, review-only contextual actions. All provider access stays in the relay.
 use crate::smart_context::{Review, collect};

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 pub(crate) fn author_end(plain: &str, signature: Option<usize>) -> usize {
     let markers = mailcraft_i18n::Lang::ALL.map(|lang| lang.t("-----Original Message-----"));

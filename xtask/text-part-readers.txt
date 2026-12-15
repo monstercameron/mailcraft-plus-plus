@@ -142,3 +142,5 @@ crates/ui-egui/src/alerts.rs 1  # a desktop alert's body text
 crates/net/src/dav.rs 1  # an HTTP request's or reply's bytes, not a message's
 crates/net/src/graph/contacts.rs 4  # a Graph request's or reply's body (JSON), not a message's
 crates/ui-egui/src/spelling_dialog.rs 1  # the owner's own draft being checked for spelling (not a received message)
+apps/mailcraft-web/src/translation.rs 3  # bounded visible excerpt in a TranslationRequest, prepared by shown_within
+crates/ui-egui/src/reading/translation.rs 2  # the translation UI's bounded excerpt and response, after shown_within

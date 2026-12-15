@@ -37,6 +37,7 @@ mod jmap_server;
 mod junk;
 pub mod learned_importance;
 pub mod load_limit;
+pub mod quick_codes;
 /// Private, local notes. These are never serialized into sent messages.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IdentityReview {

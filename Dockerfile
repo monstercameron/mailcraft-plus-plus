@@ -21,6 +21,8 @@ COPY contributors contributors
 COPY xtask xtask
 COPY apps/mailcraft apps/mailcraft
 COPY apps/mailcraft-cli apps/mailcraft-cli
+COPY apps/mailcraft-personal/Cargo.toml apps/mailcraft-personal/
+COPY apps/mailcraft-personal/src/lib.rs apps/mailcraft-personal/src/
 COPY apps/mailcraft-web/Cargo.toml apps/mailcraft-web/
 # Build the dependency graph independently of browser and server edits.
 RUN mkdir -p apps/mailcraft-web/src && printf 'fn main() {}\n' > apps/mailcraft-web/src/main.rs && \

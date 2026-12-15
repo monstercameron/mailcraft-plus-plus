@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #[path = "../../../crates/model/src/neural_queue.rs"]
 mod ledger;

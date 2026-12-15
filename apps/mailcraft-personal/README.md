@@ -1,0 +1,57 @@
+# Personal Mail for Android
+
+**Read-only preview · Android 13 or later · ARM64**
+
+Sign in with your owner password and, if enrolled, an authenticator or recovery code. The phone connects to the Personal Mail Go relay. Gmail credentials, model keys and the database encryption key stay on the server. This reader has a separate app ID from the original MailCraft Android client.
+
+* Inbox and Unread show unfiled messages. Important includes marked messages in private folders. The phone displays the browser's saved marks, rules' filing results, summaries and reminders.
+* Search sends a query in a POST body to your relay. It covers sender, subject, category, folder, summaries and previews. Full body search is unavailable.
+* Codes uses MailCraft's Rust detector on recent mail from the past hour. Missing or truncated previews can hide a code. Never-scan addresses suppress code detection, summaries and reminders. You can still read the message.
+* Refresh reads the latest committed Gmail snapshot. Pages contain up to 30 messages. The phone keeps at most 120 loaded rows. Reopen the view to return to the beginning. A changed snapshot invalidates older pages. Oversized mail may have only a preview.
+* The preview requires one synced Gmail account. It has no sending, deleting, mailbox editing, offline database or AI requests.
+
+## Security boundary
+
+The HTTPS relay accepts JSON POSTs at `/reader/v1/login`, `/reader/v1/page`, `/reader/v1/status` and `/reader/v1/logout`. A reader token cannot authenticate a browser session. It lives in memory, expires after 15 minutes and can be revoked from the web security dashboard. The phone checks status every ten seconds and locks when the activity stops or a status check fails. A stolen token can still read mail until expiry or revocation.
+
+Use a trusted TLS endpoint. Keep request bodies, Authorization and X-Reader-Token out of proxy logs. The optional extra browser sync encryption does not cover these routes. The release app uses system certificate trust, blocks cleartext and refuses redirects. Debug builds use a temporary test certificate with a fixed emulator origin.
+
+The reader requests a secure window and excludes app data from backups. Copied codes are flagged sensitive. Clearing the clipboard after a minute is best effort and only applies to an unchanged copy. Other software may retain clipboard data.
+
+## Build
+
+Use JDK 21, Android SDK platform 37.0, build tools 36.0.0, NDK 27.2.12479018 or compatible, Go 1.27.5 or later and a current Rust toolchain. This Windows ARM64 example starts at the repository root.
+
+```powershell
+rustup target add aarch64-linux-android
+$env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "$env:ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android33-clang.cmd"
+cargo build --locked -p personal-reader --target aarch64-linux-android
+$lib = "apps/mailcraft-personal/src/main/jniLibs/arm64-v8a"
+New-Item -ItemType Directory -Force -Path $lib
+Copy-Item target/aarch64-linux-android/debug/libpersonal_reader.so $lib
+```
+
+Rebuild the bridge after changing Rust code. For distribution build and copy the corresponding release library. From this directory, `./gradlew assembleRelease -PreaderOrigin=https://mail.example.org` builds an unsigned APK. Set your own HTTPS origin at build time and sign privately.
+
+## Emulator checks
+
+Start a dedicated ARM64 emulator and set ANDROID_SERIAL to its serial. The fixture creates a fresh encrypted SQLite database, sample messages and a temporary certificate. Start it at the repository root.
+
+```powershell
+$env:MAILCRAFT_READER_QA = Join-Path (Get-Location) "apps/mailcraft-personal/src/debug/res/raw"
+Set-Location relay
+go test -timeout 65m -count=1 -v -run '^TestReaderEmulator$' .
+```
+
+Wait for the synthetic reader to be ready. In another terminal run these commands from apps/mailcraft-personal.
+
+```powershell
+adb reverse tcp:18443 tcp:18443
+./gradlew.bat assembleDebug assembleDebugAndroidTest
+adb install -r build/outputs/apk/debug/PersonalReader-debug.apk
+adb install -r build/outputs/apk/androidTest/debug/PersonalReader-debug-androidTest.apk
+adb shell am instrument -w work.mailcraft.personal.qa.test/androidx.test.runner.AndroidJUnitRunner
+adb reverse --remove tcp:18443
+```
+
+Removing the generated public certificate at `src/debug/res/raw/reader_test_ca.pem` stops the fixture. Rebuild and reinstall the debug app whenever the fixture restarts. The gallery test renders only synthetic Compose state.

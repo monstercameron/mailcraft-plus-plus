@@ -148,6 +148,10 @@ func (s *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		deny()
 		return
 	}
+	if strings.HasPrefix(r.URL.Path, "/reader/") {
+		s.reader(w, r)
+		return
+	}
 	if strings.HasPrefix(r.URL.Path, "/auth/") {
 		s.factorRoutes(w, r)
 		return

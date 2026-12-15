@@ -1,0 +1,96 @@
+// SPDX-FileCopyrightText: MailCraft contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+package work.mailcraft.personal
+
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.net.Proxy
+import java.net.URL
+import javax.net.ssl.HttpsURLConnection
+import org.json.JSONObject
+
+data class ReaderState(
+    val screen:String="inbox", val rows:List<MailRow> = emptyList(), val detail:MailRow?=null,
+    val query:String="", val more:Boolean=false, val busy:Boolean=false, val notice:String="",
+    val folders:List<String> = emptyList(), val folder:String="", val dark:Boolean=false
+)
+class MailRow(
+    val id:String, val sender:String, val email:String, val subject:String, val preview:String,
+    val body:String, val summary:String, val folder:String, val date:Long, val important:Boolean,
+    val read:Boolean, val due:String, val code:String, val excluded:Boolean, val categories:List<String>
+)
+class Page(val snapshot:String,val next:Int,val folders:List<String>,val rows:List<MailRow>)
+class RelayError(val status:Int): IOException()
+
+internal object Codec {
+    init { System.loadLibrary("personal_reader") }
+    external fun unpack(bytes:ByteArray):Array<String>
+}
+
+internal object Relay {
+    private const val MAX = 13 * 1024 * 1024
+
+    private fun <T> post(route:String, token:String, json:JSONObject, read:(HttpsURLConnection)->T):T {
+        val origin=BuildConfig.ORIGIN
+        val c=URL("$origin/reader/v1/$route").openConnection(Proxy.NO_PROXY) as HttpsURLConnection
+        try {
+            c.instanceFollowRedirects=false
+            c.useCaches=false
+            c.connectTimeout=10000
+            c.readTimeout=20000
+            c.doOutput=true
+            c.requestMethod="POST"
+            c.setRequestProperty("Content-Type","application/json")
+            c.setRequestProperty("X-Personal-Mail","1")
+            c.setRequestProperty("Origin",origin)
+            c.setRequestProperty("User-Agent","MailCraft Android")
+            if(token.isNotEmpty()) c.setRequestProperty("Authorization","Bearer $token")
+            val data=json.toString().toByteArray()
+            c.setFixedLengthStreamingMode(data.size)
+            try { c.outputStream.use {it.write(data)} } finally {data.fill(0)}
+            val expected=if(route=="page") 200 else 204
+            if(c.responseCode!=expected) throw RelayError(c.responseCode)
+            return read(c)
+        } finally { c.disconnect() }
+    }
+    fun login(password:String,code:String):String =
+        post("login","",JSONObject().put("password",password).put("code",code)) {
+            it.getHeaderField("X-Reader-Token")?.takeIf { value -> value.matches(Regex("[a-f0-9]{64}")) }
+                ?: throw RelayError(502)
+        }
+    fun logout(token:String) = post("logout",token,JSONObject()) { Unit }
+    fun status(token:String) = post("status",token,JSONObject()) { Unit }
+
+    fun page(token:String, view:String, query:String="", folder:String="", id:String="", snapshot:String="", offset:Int=0):Page {
+        val request=JSONObject().put("view",view).put("query",query).put("folder",folder)
+            .put("id",id).put("snapshot",snapshot).put("offset",offset)
+        return post("page",token,request) { c ->
+            if(c.contentType!="application/json" || c.contentLengthLong>MAX) throw RelayError(502)
+            val data=ByteArrayOutputStream()
+            c.inputStream.use { source ->
+                val block=ByteArray(16384)
+                while(true) {
+                    val n=source.read(block)
+                    if(n<0) break
+                    if(data.size()+n>MAX) throw RelayError(502)
+                    data.write(block,0,n)
+                }
+            }
+            // The JNI decoder validates the wire format and runs MailCraft MIME.
+            val fields=Codec.unpack(data.toByteArray()).iterator()
+            if(!fields.hasNext()) throw RelayError(502)
+            val revision=fields.next()
+            val next=fields.next().toInt()
+            val folders=List(fields.next().toInt()){fields.next()}
+            val rows=mutableListOf<MailRow>()
+            while(fields.hasNext()) {
+                val row=MailRow(fields.next(),fields.next(),fields.next(),fields.next(),fields.next(),
+                    fields.next(),fields.next(),fields.next(),fields.next().toLong(),fields.next().toBoolean(),
+                    fields.next().toBoolean(),fields.next(),fields.next(),fields.next().toBoolean(),
+                    fields.next().split('\n').filter(String::isNotBlank))
+                rows.add(row)
+            }
+            Page(revision,next,folders,rows)
+        }
+    }
+}

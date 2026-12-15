@@ -86,6 +86,7 @@ pub const TABLE: &[(&str, Class)] = &[
     // The binding for the phone apps (UniFFI to Kotlin and Swift): a front end beside `ui-egui`
     // that never depends on a UI toolkit, and is not part of the browser build.
     ("mobile", Class::Layer(6)),
+    ("personal-reader", Class::Layer(6)),
     ("testkit", Class::Testkit),
     // apps and tooling
     ("mailcraft", Class::Exempt),
