@@ -69,6 +69,7 @@ type filingResponse struct {
 	Examples           []filingExample
 	Undo               bool
 	Sender, Subject    string
+	Folder             string `json:",omitempty"`
 }
 type filingOp struct {
 	Change  *phoneChange
@@ -122,6 +123,20 @@ func (t routeTarget) valid(labels []filingLabel) bool {
 		}
 	}
 	return false
+}
+func hasFilingCategory(categories []string, name string) bool {
+	return slices.ContainsFunc(categories, func(n string) bool { return rescanSameCategory(n, name) })
+}
+func filedTargetFor(m *readerMessage, labels []filingLabel, prev routeChoice, hasPrev bool) (routeTarget, bool) {
+	if hasPrev && !prev.Undo && !prev.Target.Keep && prev.Target.Folder == m.Folder && prev.Target.valid(labels) && hasFilingCategory(m.Categories, prev.Target.Name) {
+		return prev.Target, true
+	}
+	for _, l := range labels {
+		if l.Folder == m.Folder && hasFilingCategory(m.Categories, l.Name) {
+			return routeTarget{Name: l.Name, Rule: l.Rule, Folder: l.Folder}, true
+		}
+	}
+	return routeTarget{}, false
 }
 func filingLinks(h []byte) []string {
 	msg, e := mail.ReadMessage(bytes.NewReader(h))
@@ -341,6 +356,8 @@ func (s *storage) filingRequest(ctx context.Context, in filingInput) (any, int) 
 	var seed *readerMessage
 	var seedSource entry
 	var links []string
+	var filedTarget routeTarget
+	var filedHad bool
 	prior := map[string]int{}
 	for _, src := range idx.Rows {
 		if ctx.Err() != nil {
@@ -368,12 +385,37 @@ func (s *storage) filingRequest(ctx context.Context, in filingInput) (any, int) 
 		}
 		sender := strings.ToLower(strings.TrimSpace(m.From.Email))
 		if m.Folder != box.ID {
-			if target.Folder == m.Folder && slices.Contains(m.Categories, target.Name) {
+			if target.Folder == m.Folder && hasFilingCategory(m.Categories, target.Name) {
 				prior[sender]++
+			}
+			if uid == source && m.UID == 0 {
+				prev, hasPrev := b.Choices[uid]
+				if !(hasPrev && prev.Undo && !prev.Done) {
+					if matched, ok := filedTargetFor(m, labels, prev, hasPrev); ok && meta.folders[matched.Folder].Name != "" {
+						filedTarget = matched
+						seed = m
+						seedSource = src
+						reply.Sender = sender
+						reply.Subject = readerClip(m.Subject, 240)
+						reply.Folder = readerClip(meta.folders[matched.Folder].Name, 240)
+					}
+				}
 			}
 			continue
 		}
 		if c, exists := b.Choices[uid]; exists && !c.Undo {
+			if uid == source && !c.Done && !c.Target.Keep && c.Target.valid(labels) &&
+				(c.Local == 0 || m.ID == c.Local) && (c.Identity == "" || c.Identity == m.MessageID) &&
+				meta.folders[c.Target.Folder].Name != "" {
+				filedTarget = c.Target
+				filedHad = c.Had
+				seed = m
+				seedSource = src
+				reply.Sender = sender
+				reply.Subject = readerClip(m.Subject, 240)
+				reply.Folder = readerClip(meta.folders[c.Target.Folder].Name, 240)
+				continue
+			}
 			reply.Protected++
 			continue
 		}
@@ -390,6 +432,10 @@ func (s *storage) filingRequest(ctx context.Context, in filingInput) (any, int) 
 		return nil, 409
 	}
 	if in.Action == "options" {
+		if filedTarget.Rule != 0 {
+			reply.Protected = 0
+			return reply, 200
+		}
 		seen := map[string]bool{}
 		for _, r := range candidates {
 			sender := strings.ToLower(strings.TrimSpace(r.m.From.Email))
@@ -401,6 +447,38 @@ func (s *storage) filingRequest(ctx context.Context, in filingInput) (any, int) 
 		sort.SliceStable(reply.Suggestions, func(i, j int) bool { return prior[reply.Suggestions[i]] > prior[reply.Suggestions[j]] })
 		reply.Suggestions = reply.Suggestions[:min(len(reply.Suggestions), 12)]
 		return reply, 200
+	}
+	if filedTarget.Rule != 0 {
+		if !in.Keep || in.Category != "" {
+			return nil, 409
+		}
+		if in.Scope != "one" || in.Existing || in.Future || in.Phrase != "" || in.Sender != "" {
+			return nil, 400
+		}
+		applying := in.Action == "apply"
+		in.Action = "preview"
+		supplied := in.Stamp
+		in.Stamp = ""
+		payload, _ := asJSON(in)
+		reply.Stamp = fingerprint(append([]byte(stamp), payload...))
+		reply.Matches = 1
+		reply.Protected = 0
+		reply.Examples = []filingExample{{readerClip(seed.From.Email, 160), readerClip(seed.Subject, 180)}}
+		if !applying {
+			return reply, 200
+		}
+		if supplied != reply.Stamp {
+			return nil, 409
+		}
+		b.Choices[source] = routeChoice{
+			Target:   filedTarget,
+			Had:      filedHad,
+			Undo:     true,
+			Done:     false,
+			Local:    seed.ID,
+			Identity: seed.MessageID,
+		}
+		return s.commitBook(ctx, b, stamp, idx, key)
 	}
 	if !target.valid(labels) || !in.Keep && target.Rule == 0 {
 		return nil, 409
@@ -469,7 +547,7 @@ func (s *storage) filingRequest(ctx context.Context, in filingInput) (any, int) 
 	b.Last = p.ID
 	for _, r := range matched {
 		uid := uint32(r.src.UID)
-		b.Choices[uid] = routeChoice{Batch: p.ID, Target: target, Had: slices.Contains(r.m.Categories, target.Name), Local: r.m.ID, Identity: r.m.MessageID, Done: target.Keep}
+		b.Choices[uid] = routeChoice{Batch: p.ID, Target: target, Had: hasFilingCategory(r.m.Categories, target.Name), Local: r.m.ID, Identity: r.m.MessageID, Done: target.Keep}
 	}
 	return s.commitBook(ctx, b, stamp, idx, key)
 }
@@ -683,7 +761,7 @@ func (s *storage) settleFiling(ctx context.Context, tx *sql.Tx, b *filingBook, d
 			changed = true
 		} else if m.Folder == c.Target.Folder && (!c.Undo || c.Local == 0) {
 			var info readerMessage
-			if json.Unmarshal(after.messages[m.ID], &info) == nil && slices.Contains(info.Categories, c.Target.Name) {
+			if json.Unmarshal(after.messages[m.ID], &info) == nil && hasFilingCategory(info.Categories, c.Target.Name) {
 				c.Done = !c.Undo
 				c.Local = m.ID
 				c.Identity = info.MessageID
@@ -710,11 +788,11 @@ func projectChoice(c routeChoice, m *readerMessage, inbox uint64, folders map[ui
 		}
 		m.Folder = inbox
 		if !c.Had {
-			m.Categories = slices.DeleteFunc(m.Categories, func(n string) bool { return n == c.Target.Name })
+			m.Categories = slices.DeleteFunc(m.Categories, func(n string) bool { return rescanSameCategory(n, c.Target.Name) })
 		}
 	} else if m.Folder == inbox {
 		m.Folder = c.Target.Folder
-		if !slices.Contains(m.Categories, c.Target.Name) {
+		if !hasFilingCategory(m.Categories, c.Target.Name) {
 			m.Categories = append(m.Categories, c.Target.Name)
 		}
 	}

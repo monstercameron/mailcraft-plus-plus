@@ -9,9 +9,8 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"io"
-	"mime"
 	"net/http"
 	"net/mail"
 	"strings"
@@ -25,6 +24,8 @@ import (
 // enrolled phone can change a message or submit a reviewed draft.
 type phoneAction struct {
 	Action, ID, Nonce, From, To, Cc, Subject, Text string
+	Bcc                                            string            `json:",omitempty"`
+	Attachments                                    []phoneAttachment `json:",omitempty"`
 	At                                             int64
 }
 type phoneSource struct {
@@ -156,56 +157,6 @@ func sourceHeader(src phoneSource) mail.Header {
 	return mail.Header{}
 }
 
-func composePhone(in phoneAction, src phoneSource) ([]byte, error) {
-	if !strings.EqualFold(in.From, src.email) || strings.TrimSpace(in.Text) == "" || len(in.Text) > 512<<10 || hasControlChar(in.Subject) || len(in.Subject) > 800 || strings.ContainsRune(in.Text, 0) {
-		return nil, errGmailInvalidMIME
-	}
-	to, e := parseStrictAddressList(in.To)
-	if e != nil {
-		return nil, e
-	}
-	var cc []string
-	if strings.TrimSpace(in.Cc) != "" {
-		cc, e = parseStrictAddressList(in.Cc)
-		if e != nil {
-			return nil, e
-		}
-	}
-	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "From: %s\r\nTo: %s\r\n", src.email, strings.Join(to, ",\r\n "))
-	if len(cc) > 0 {
-		fmt.Fprintf(&buf, "Cc: %s\r\n", strings.Join(cc, ",\r\n "))
-	}
-	fmt.Fprintf(&buf, "Date: %s\r\nSubject: %s\r\n", time.Now().UTC().Format(time.RFC1123Z), mime.QEncoding.Encode("utf-8", in.Subject))
-	if in.Action == "reply" || in.Action == "replyAll" {
-		h := sourceHeader(src)
-		parent := h.Get("Message-Id")
-		safe := func(v string) bool {
-			return len(v) > 4 && len(v) <= 254 && strings.HasPrefix(v, "<") && strings.HasSuffix(v, ">") && canonicalEmailAddress(v[1:len(v)-1]) != ""
-		}
-		if safe(parent) {
-			fmt.Fprintf(&buf, "In-Reply-To: %s\r\nReferences: ", parent)
-			refs := strings.Fields(h.Get("References"))
-			for _, v := range refs[max(0, len(refs)-20):] {
-				if safe(v) && v != parent {
-					fmt.Fprintf(&buf, "%s\r\n ", v)
-				}
-			}
-			fmt.Fprintf(&buf, "%s\r\n", parent)
-		}
-	}
-	buf.WriteString("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n")
-	body := strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(in.Text)
-	encoded := base64.StdEncoding.EncodeToString([]byte(strings.ReplaceAll(body, "\n", "\r\n")))
-	for len(encoded) > 0 {
-		n := min(76, len(encoded))
-		buf.WriteString(encoded[:n])
-		buf.WriteString("\r\n")
-		encoded = encoded[n:]
-	}
-	return buf.Bytes(), validateGmailSendMIME(buf.Bytes(), src.email)
-}
-
 // Consume each device operation once, before contacting Gmail. Even a relay
 // restart or an uncertain network response must never resend a draft.
 func (s *storage) claimPhone(ctx context.Context, device string, in phoneAction) int {
@@ -244,9 +195,22 @@ func (s *relay) readerAction(w http.ResponseWriter, r *http.Request, device *rea
 		w.WriteHeader(403)
 		return
 	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	// Bound memory before decoding signed messages that may carry files.
+	select {
+	case s.documentSlots <- struct{}{}:
+		defer func() { <-s.documentSlots }()
+	default:
+		w.WriteHeader(429)
+		return
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, phoneActionBodyLimit))
 	if err != nil {
-		w.WriteHeader(413)
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			w.WriteHeader(413)
+			return
+		}
+		w.WriteHeader(400)
 		return
 	}
 	var in phoneAction
@@ -256,16 +220,26 @@ func (s *relay) readerAction(w http.ResponseWriter, r *http.Request, device *rea
 		w.WriteHeader(400)
 		return
 	}
+	sending := false
 	switch in.Action {
-	case "prepare", "new", "reply", "replyAll", "forward", "read", "unread", "important", "unimportant", "trash":
+	case "new", "reply", "replyAll", "forward":
+		sending = true
+	case "prepare", "read", "unread", "important", "unimportant", "trash":
 	default:
 		w.WriteHeader(400)
 		return
 	}
 	if in.Action != "prepare" {
 		sig, err := base64.StdEncoding.Strict().DecodeString(r.Header.Get("X-Action-Signature"))
-		digest := sha256.Sum256([]byte("MailCraft action v1\n" + s.origin + "\n" + device.id + "\n" + string(raw)))
-		if err != nil || !ecdsa.VerifyASN1(device.key, digest[:], sig) {
+		h := sha256.New()
+		h.Write([]byte("MailCraft action v1\n"))
+		h.Write([]byte(s.origin))
+		h.Write([]byte("\n"))
+		h.Write([]byte(device.id))
+		h.Write([]byte("\n"))
+		h.Write(raw)
+		digest := h.Sum(nil)
+		if err != nil || !ecdsa.VerifyASN1(device.key, digest, sig) {
 			w.WriteHeader(403)
 			return
 		}
@@ -274,11 +248,8 @@ func (s *relay) readerAction(w http.ResponseWriter, r *http.Request, device *rea
 			return
 		}
 	}
-	select {
-	case s.documentSlots <- struct{}{}:
-		defer func() { <-s.documentSlots }()
-	default:
-		w.WriteHeader(429)
+	if !sending && (in.Bcc != "" || len(in.Attachments) > 0) {
+		w.WriteHeader(400)
 		return
 	}
 	ctx := r.Context()
@@ -307,6 +278,10 @@ func (s *relay) readerAction(w http.ResponseWriter, r *http.Request, device *rea
 		}
 		mimeBody, e := composePhone(in, src)
 		if e != nil {
+			if errors.Is(e, errPhoneTooLarge) {
+				w.WriteHeader(413)
+				return
+			}
 			w.WriteHeader(422)
 			return
 		}
@@ -360,8 +335,15 @@ func (s *relay) phoneRead(parent context.Context, w *worker, src phoneSource, re
 		return 409
 	}
 	rows, e := c.Fetch(imap.UIDSetNum(src.entry.UID), &imap.FetchOptions{UID: true}).Collect()
-	if e != nil || len(rows) != 1 || rows[0].UID != src.entry.UID {
-		return 409
+	if e != nil {
+		return http.StatusServiceUnavailable
+	}
+	if len(rows) == 0 {
+		s.requestWorkerRefresh(w)
+		return http.StatusGone
+	}
+	if len(rows) != 1 || rows[0].UID != src.entry.UID {
+		return http.StatusConflict
 	}
 	if storeGmailFlags(c, []gmailFlagChange{{Folder: "INBOX", UID: src.entry.UID, Read: &read}}) != nil {
 		return 503

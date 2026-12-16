@@ -83,6 +83,19 @@ func TestSignedPhoneActions(t *testing.T) {
 			}
 		}
 		raw, _ := json.Marshal(in)
+		if action == "new" {
+			// Exercise the Android wire format with a payload above the old 1 MiB limit.
+			var msg map[string]any
+			if err := json.Unmarshal(raw, &msg); err != nil {
+				t.Fatal(err)
+			}
+			msg["Bcc"] = "audit@example.org"
+			msg["Attachments"] = []map[string]string{{
+				"Name": "sample.pdf", "Type": "application/pdf",
+				"Data": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("test"), 256<<10)),
+			}}
+			raw, _ = json.Marshal(msg)
+		}
 		req := httptest.NewRequest("POST", s.origin+"/reader/v1/action", bytes.NewReader(raw))
 		if signed {
 			digest := sha256.Sum256([]byte("MailCraft action v1\n" + s.origin + "\nphone\n" + string(raw)))
@@ -130,6 +143,19 @@ func TestSignedPhoneActions(t *testing.T) {
 	}
 	if len(sent) != 4 {
 		t.Fatal("duplicate or missing delivery", len(sent))
+	}
+	for i := 0; i < 4; i++ {
+		msg, err := mail.ReadMessage(bytes.NewReader(<-sent))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 3 {
+			if msg.Header.Get("Bcc") != "audit@example.org" || !strings.HasPrefix(msg.Header.Get("Content-Type"), "multipart/mixed") {
+				t.Fatal("outbound file or blind copy missing from signed send")
+			}
+		} else if msg.Header.Get("Bcc") != "" {
+			t.Fatal("unexpected blind copy")
+		}
 	}
 	fake.mu.Lock()
 	defer fake.mu.Unlock()

@@ -251,7 +251,10 @@ func (s *storage) readerPage(ctx context.Context, q readerQuery, helper string) 
 			due[r.Message] = r.Day
 		}
 	}
-	search := strings.ToLower(strings.TrimSpace(q.Query))
+	var search readerSearch
+	if q.View == "search" {
+		search = parseReaderSearch(q.Query)
+	}
 	var rows []readerRow
 	batch := newImportanceBatch(m.LearnedImportance.Rules, account.ID, idx.Validity)
 	for _, src := range idx.Rows {
@@ -349,7 +352,7 @@ func (s *storage) readerPage(ctx context.Context, q readerQuery, helper string) 
 				continue
 			}
 		case "search":
-			if search != "" && !strings.Contains(strings.ToLower(strings.Join([]string{r.Sender, r.Email, r.Subject, r.Folder, strings.Join(r.Categories, " "), r.Preview, r.Summary}, "\n")), search) {
+			if !search.matches(r) {
 				continue
 			}
 		case "detail":
